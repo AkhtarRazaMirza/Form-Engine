@@ -1,0 +1,41 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(timeout 400 pnpm run check-types)",
+      "Bash(timeout 500 pnpm run build)",
+      "Bash(curl -s -m 3 http://localhost:8000/health)",
+      "Bash(timeout 200 ./node_modules/.bin/tsc --noEmit -p packages/trpc/tsconfig.json)",
+      "Bash(timeout 200 ./node_modules/.bin/tsc --noEmit -p packages/services/tsconfig.json)",
+      "Bash(timeout 240 ./node_modules/.bin/tsc --noEmit -p packages/trpc/tsconfig.json)",
+      "Bash(echo \"TRPC tsc exit: $?\")",
+      "Bash(timeout 240 ./node_modules/.bin/tsc --noEmit -p packages/services/tsconfig.json)",
+      "Bash(echo \"SERVICES tsc exit: $?\")",
+      "Bash(timeout 240 ./node_modules/.bin/tsc --noEmit -p packages/database/tsconfig.json)",
+      "Bash(NODE_ENV=production PORT=8099 DATABASE_URL=postgres://postgres:postgres@localhost:5432/dev JWT_SECRET=x timeout 20 node \"/home/akhtarraza/Documents/projects/fullstack/Form builder/node_modules/.pnpm/tsx@4.21.0/node_modules/tsx/dist/cli.mjs\" ./src/index.ts)",
+      "Bash(cp apps/web/components/ui/resizable.tsx /tmp/resizable.tsx.bak)",
+      "Bash(rm apps/web/components/ui/resizable.tsx)",
+      "Bash(timeout 300 pnpm --filter web lint)",
+      "Bash(cp /tmp/resizable.tsx.bak apps/web/components/ui/resizable.tsx)",
+      "Bash(pkill -f \"next start --port 3111\")",
+      "Bash(node -e 'try{require.resolve\\('\\\\''@repo/logger'\\\\'',{paths:['\\\\''__TRACKED_VAR__/dist'\\\\'']}\\);console.log\\('\\\\''RESOLVES'\\\\''\\)}catch\\(e\\){console.log\\('\\\\''FAILS:'\\\\'',e.code\\)}')",
+      "Bash(node -e 'try{require.resolve\\('\\\\''@repo/logger'\\\\'',{paths:['\\\\''__TRACKED_VAR__'\\\\'']}\\);console.log\\('\\\\''resolves from apps/api root: YES'\\\\''\\)}catch\\(e\\){console.log\\('\\\\''from apps/api root: FAILS'\\\\''\\)}')",
+      "Bash(cp packages/logger/env.ts /tmp/logger-env.ts.bak)",
+      "Bash(cp apps/api/src/env.ts /tmp/api-env.ts.bak)",
+      "Bash(node --input-type=module -e ' *)",
+      "Bash(pkill -f \"next start --port 3121\")",
+      "Bash(pkill -f \"next start --port 3131\")",
+      "Bash(docker exec *)",
+      "Bash(curl -s -o /dev/null -w \"POST / -> %{http_code}\\\\n\" --max-time 5 -X POST -H \"Content-Type: application/json\" -d '{}' http://localhost:8000/)",
+      "Bash(curl -s --max-time 15 \"http://localhost:3000/_next/static/chunks/_da7cacc2._.js\")",
+      "Bash(grep -oP '.{0,120}localhost:8000.{0,160}')",
+      "Bash(grep -oP '.{0,110}\\\\b404\\\\b.{0,90}' /tmp/mozlog.moz_log)",
+      "Bash(grep -ioP '.{0,90}\\(CORS|NS_ERROR[A-Z_]*\\).{0,70}' /tmp/mozlog.moz_log)",
+      "Bash(awk '/form.getForm/{found=1} found' /tmp/mozlog.moz_log)",
+      "Bash(timeout 300 npx turbo run check-types)",
+      "Bash(timeout 600 npx turbo run build)",
+      "Bash(node -e ' *)",
+      "Bash(timeout 400 npx turbo run build --force)",
+      "Bash(python3 -c ' *)"
+    ]
+  }
+}

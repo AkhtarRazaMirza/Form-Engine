@@ -1,0 +1,282 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * ---------------------------------------------------------------------------
+ * Design tokens
+ *
+ * Two layers live here:
+ *   1. Expressive tokens (surface / hairline / ink / brand / signal) — what
+ *      application code should reach for.
+ *   2. shadcn compatibility tokens (background, card, primary, …) — mapped onto
+ *      layer 1 so every primitive in components/ui inherits the identity
+ *      without being rewritten.
+ *
+ * The product is dark-only, so values are declared once and .dark mirrors them
+ * for any primitive that hardcodes a dark: variant.
+ * ---------------------------------------------------------------------------
+ */
+
+@theme inline {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* Tight and technical. Overriding these reshapes every shadcn primitive. */
+  --radius-xs: 2px;
+  --radius-sm: 3px;
+  --radius-md: 4px;
+  --radius-lg: 6px;
+  --radius-xl: 8px;
+  --radius-2xl: 10px;
+  --radius-3xl: 12px;
+  --radius-4xl: 14px;
+
+  /* Surfaces */
+  --color-void: var(--surface-void);
+  --color-base: var(--surface-base);
+  --color-raised: var(--surface-raised);
+  --color-overlay: var(--surface-overlay);
+  --color-inset: var(--surface-inset);
+
+  /* Hairlines — elevation is drawn, never shadowed */
+  --color-hairline: var(--line);
+  --color-hairline-subtle: var(--line-subtle);
+  --color-hairline-strong: var(--line-strong);
+
+  /* Ink ramp */
+  --color-ink: var(--text-1);
+  --color-ink-2: var(--text-2);
+  --color-ink-3: var(--text-3);
+  --color-ink-4: var(--text-4);
+
+  /* Brand */
+  --color-brand: var(--brand);
+  --color-brand-ink: var(--brand-ink);
+  --color-brand-dim: var(--brand-dim);
+  --color-brand-wash: var(--brand-wash);
+
+  /* Rationed secondary — state and progress only, never decoration */
+  --color-signal: var(--signal);
+  --color-signal-wash: var(--signal-wash);
+
+  --color-danger: var(--danger);
+  --color-warning: var(--warning);
+
+  /* Motion */
+  --ease-swift: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+
+  /* Reserved for genuinely floating layers (dialogs, popovers, menus).
+     Inline elevation is drawn with hairlines, never shadowed. */
+  --shadow-drop: 0 16px 40px -12px oklch(0 0 0 / 0.7), 0 0 0 1px oklch(0 0 0 / 0.3);
+
+  /* shadcn compatibility surface */
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+:root {
+  --radius: 6px;
+
+  /* Obsidian ladder — near-neutral, a whisper of cool */
+  --surface-void: oklch(0.11 0.006 265);
+  --surface-base: oklch(0.14 0.007 265);
+  --surface-raised: oklch(0.17 0.008 265);
+  --surface-overlay: oklch(0.2 0.009 265);
+  --surface-inset: oklch(0.09 0.005 265);
+
+  --line-subtle: oklch(0.22 0.008 265);
+  --line: oklch(0.27 0.01 265);
+  --line-strong: oklch(0.34 0.012 265);
+
+  --text-1: oklch(0.96 0.004 265);
+  --text-2: oklch(0.72 0.008 265);
+  --text-3: oklch(0.55 0.008 265);
+  --text-4: oklch(0.42 0.008 265);
+
+  /* Lime. High lightness so near-black sits on it at a large contrast ratio. */
+  --brand: oklch(0.87 0.22 130);
+  --brand-ink: oklch(0.16 0.03 130);
+  --brand-dim: oklch(0.62 0.15 130);
+  --brand-wash: oklch(0.87 0.22 130 / 0.1);
+
+  --signal: oklch(0.8 0.13 205);
+  --signal-wash: oklch(0.8 0.13 205 / 0.12);
+
+  --danger: oklch(0.66 0.2 25);
+  --warning: oklch(0.8 0.16 75);
+
+  --background: var(--surface-void);
+  --foreground: var(--text-1);
+  --card: var(--surface-raised);
+  --card-foreground: var(--text-1);
+  --popover: var(--surface-overlay);
+  --popover-foreground: var(--text-1);
+  --primary: var(--brand);
+  --primary-foreground: var(--brand-ink);
+  --secondary: var(--surface-raised);
+  --secondary-foreground: var(--text-1);
+  --muted: var(--surface-base);
+  --muted-foreground: var(--text-3);
+  /* shadcn's --accent is a hover surface, not the brand colour. */
+  --accent: oklch(0.21 0.009 265);
+  --accent-foreground: var(--text-1);
+  --destructive: var(--danger);
+  --destructive-foreground: oklch(0.98 0 0);
+  --border: var(--line);
+  --input: var(--line-strong);
+  --ring: var(--brand);
+
+  --chart-1: var(--brand);
+  --chart-2: var(--signal);
+  --chart-3: oklch(0.76 0.18 70);
+  --chart-4: oklch(0.68 0.14 300);
+  --chart-5: oklch(0.64 0.19 16);
+
+  --sidebar: var(--surface-base);
+  --sidebar-foreground: var(--text-1);
+  --sidebar-primary: var(--brand);
+  --sidebar-primary-foreground: var(--brand-ink);
+  --sidebar-accent: oklch(0.21 0.009 265);
+  --sidebar-accent-foreground: var(--text-1);
+  --sidebar-border: var(--line-subtle);
+  --sidebar-ring: var(--brand);
+}
+
+.dark {
+  --surface-void: oklch(0.11 0.006 265);
+  --surface-base: oklch(0.14 0.007 265);
+  --surface-raised: oklch(0.17 0.008 265);
+  --surface-overlay: oklch(0.2 0.009 265);
+  --surface-inset: oklch(0.09 0.005 265);
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    /* Grain lives on the root background so panels naturally sit above it —
+       no overlay element, no stacking-context fragility. */
+    background-color: var(--surface-void);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E");
+  }
+
+  body {
+    @apply bg-transparent text-ink antialiased;
+    font-synthesis-weight: none;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: var(--brand-wash);
+    color: var(--text-1);
+  }
+
+  /* One visible, consistent focus treatment everywhere. */
+  :focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+    border-radius: var(--radius-sm);
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--line);
+    border: 3px solid transparent;
+    background-clip: content-box;
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--line-strong);
+    background-clip: content-box;
+  }
+
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+}
+
+@layer components {
+  /*
+   * The signature micro-label: mono, uppercase, wide tracking. Used for every
+   * status chip, field-type tag, metric caption, timestamp and key hint.
+   */
+  .mono-label {
+    @apply font-mono text-[11px] uppercase tracking-[0.08em];
+  }
+
+  /* Editorial display sizing — tight tracking at large optical sizes. */
+  .display {
+    @apply font-sans font-medium tracking-[-0.03em];
+  }
+
+  /* Hairline grid used behind the builder canvas. */
+  .canvas-grid {
+    background-size: 32px 32px;
+    background-image:
+      linear-gradient(to right, oklch(1 0 0 / 0.022) 1px, transparent 1px),
+      linear-gradient(to bottom, oklch(1 0 0 / 0.022) 1px, transparent 1px);
+  }
+}
+
+@layer utilities {
+  /* Tabular numerals keep metrics and timestamps from shifting as they update. */
+  .numeric {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
