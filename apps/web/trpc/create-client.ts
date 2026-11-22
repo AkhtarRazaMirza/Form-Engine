@@ -5,15 +5,40 @@ interface CreateTRPCHttpBatchClientClientOpts {
   enableStreaming?: boolean;
 }
 
+function getBaseUrl(): string {
+  // In the browser, use empty string to make same-origin requests (e.g. /trpc),
+  // unless an explicit NEXT_PUBLIC_API_URL is configured.
+  if (typeof window !== "undefined") {
+    if (env.NEXT_PUBLIC_API_URL) {
+      return env.NEXT_PUBLIC_API_URL.replace(/\/+$/, "");
+    }
+    return "";
+  }
+
+  // On the server (SSR, RSC, Server Actions, Route Handlers):
+  // 1. Prioritize internal service binding injected by Vercel
+  if (process.env.API_URL) {
+    return process.env.API_URL.replace(/\/+$/, "");
+  }
+
+  // 2. Fall back to public API URL if available
+  if (env.NEXT_PUBLIC_API_URL) {
+    return env.NEXT_PUBLIC_API_URL.replace(/\/+$/, "");
+  }
+
+  // 3. Fallback for local development
+  return "http://localhost:8000";
+}
+
 export const createTRPCHttpBatchClientClient = (opts?: CreateTRPCHttpBatchClientClientOpts) => {
   const c = opts?.enableStreaming ? httpBatchStreamLink : httpLink;
 
-  // NEXT_PUBLIC_API_URL is the API origin (e.g. http://localhost:8000, with or
-  // without a trailing slash). Normalize it into the full tRPC endpoint, keeping
-  // any existing "/trpc" suffix intact, so the result is exactly http://host/trpc
-  // — never //trpc or /trpc/trpc.
-  const apiBase = (env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/trpc").replace(/\/+$/, "");
-  const url = apiBase.endsWith("/trpc") ? apiBase : `${apiBase}/trpc`;
+  const base = getBaseUrl();
+  const url = base
+    ? base.endsWith("/trpc")
+      ? base
+      : `${base}/trpc`
+    : "/trpc";
 
   return c({
     url,

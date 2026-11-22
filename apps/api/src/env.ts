@@ -8,7 +8,11 @@ const envSchema = z.object({
 });
 
 function createEnv(env: NodeJS.ProcessEnv) {
-  const safeParseResult = envSchema.safeParse(env);
+  const defaultBaseUrl = env.VERCEL_URL ? `https://${env.VERCEL_URL}` : "http://localhost:8000";
+  const schema = envSchema.extend({
+    BASE_URL: z.string().default(defaultBaseUrl),
+  });
+  const safeParseResult = schema.safeParse(env);
   if (!safeParseResult.success) throw new Error(safeParseResult.error.message);
   return safeParseResult.data;
 }
