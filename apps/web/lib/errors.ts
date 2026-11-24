@@ -1,4 +1,28 @@
 /**
+ * Explicit allowlist of approved, safe user-facing registration error messages.
+ * Any message not in this allowlist is replaced with the generic fallback message.
+ */
+export const ALLOWED_REGISTRATION_ERROR_MESSAGES = new Set([
+  "An account with this email already exists.",
+  "Passwords do not match.",
+  "Must be at least 8 characters long.",
+  "An unexpected error occurred during registration. Please try again.",
+]);
+
+export const GENERIC_REGISTRATION_ERROR_MESSAGE =
+  "An unexpected error occurred during registration. Please try again.";
+
+export function sanitizeSignupErrorMessage(error: unknown): string {
+  if (typeof error === "string" && ALLOWED_REGISTRATION_ERROR_MESSAGES.has(error)) {
+    return error;
+  }
+  if (error instanceof Error && ALLOWED_REGISTRATION_ERROR_MESSAGES.has(error.message)) {
+    return error.message;
+  }
+  return GENERIC_REGISTRATION_ERROR_MESSAGE;
+}
+
+/**
  * Backend services throw plain `Error`, so tRPC reports bad credentials and
  * duplicate emails alike as INTERNAL_SERVER_ERROR. Only the message text
  * distinguishes them, so matching on message is the only option available.
@@ -24,15 +48,15 @@ function messageOf(error: unknown): string {
 }
 
 export function mapSignUpError(error: unknown): MappedError {
-  const raw = messageOf(error).toLowerCase();
-
-  if (raw.includes("already exists")) {
-    return { message: "An account with this email already exists.", field: "email" };
+  const sanitized = sanitizeSignupErrorMessage(error);
+  if (sanitized === "An account with this email already exists.") {
+    return { message: sanitized, field: "email" };
   }
+  const raw = messageOf(error).toLowerCase();
   if (raw.includes("fetch") || raw.includes("network")) {
     return { message: "Cannot reach the server. Check your connection and try again." };
   }
-  return { message: GENERIC };
+  return { message: sanitized };
 }
 
 export function mapSignInError(error: unknown): MappedError {
