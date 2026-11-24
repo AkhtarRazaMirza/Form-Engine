@@ -42,7 +42,7 @@ app.use(
 
 app.use(cookieParser())
 
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
 
 app.get("/", (req, res) => {
   return res.json({ message: "Streamyst is up and running..." });

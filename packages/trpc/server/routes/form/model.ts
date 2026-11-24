@@ -98,8 +98,9 @@ export const submitFormInputModel = z.object({
     formId: z.string().uuid().describe('UUID of the form being submitted'),
     values: z.array(z.object({
         formFieldId: z.string().uuid().describe('UUID of the form field'),
-        value: z.string().describe('Answer value for this field'),
-    })).min(1),
+        value: z.string().max(10_000, 'Answer exceeds maximum allowed length of 10000 characters').describe('Answer value for this field'),
+        type: z.string().optional().describe('Optional field type snapshot'),
+    })).min(1, 'At least one field value is required').max(200, 'Submission contains too many answers (maximum allowed is 200)'),
 })
 
 export const submitFormOutputModel = z.object({
@@ -117,6 +118,7 @@ export const getFormSubmissionsOutputModel = z.array(
         values: z.array(z.object({
             formFieldId: z.string(),
             value: z.string(),
+            type: z.string().optional(),
         })).nullable(),
     })
 )

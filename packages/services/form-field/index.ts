@@ -1,6 +1,7 @@
 import { db, eq, max, asc, and } from '@repo/database'
 import { formFieldsTable } from '@repo/database/models/form-field'
 import { formsTable } from '@repo/database/models/form'
+import { formSubmissionTable } from '@repo/database/models/form-submission'
 import {
     type CreateFieldInputType, createFieldInput,
     type UpdateFieldInputType, updateFieldInput,
@@ -59,6 +60,26 @@ class FormFieldService {
 
     public async updateField(payload: UpdateFieldInputType) {
         const { fieldId, ...updates } = await updateFieldInput.parseAsync(payload)
+
+        // Prevent unsafe PASSWORD to non-PASSWORD mutation if historical submissions exist
+        if (updates.type !== undefined && updates.type !== 'PASSWORD') {
+            const existing = await db
+                .select({ type: formFieldsTable.type, formId: formFieldsTable.formId })
+                .from(formFieldsTable)
+                .where(eq(formFieldsTable.id, fieldId))
+
+            if (existing.length > 0 && existing[0]?.type === 'PASSWORD' && existing[0]?.formId) {
+                const subCount = await db
+                    .select({ id: formSubmissionTable.id })
+                    .from(formSubmissionTable)
+                    .where(eq(formSubmissionTable.formId, existing[0].formId))
+                    .limit(1)
+
+                if (subCount.length > 0) {
+                    throw new Error('Cannot change field type from PASSWORD to another type when submissions exist')
+                }
+            }
+        }
 
         const patch: Partial<typeof formFieldsTable.$inferInsert> = {}
         if (updates.label !== undefined) patch.label = updates.label

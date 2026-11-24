@@ -66,6 +66,18 @@ export function mapActionError(error: unknown, fallback = GENERIC): string {
   }
   if (lower.includes("unauthorized")) return "Your session has expired. Please sign in again.";
 
+  // Return sanitized validation messages directly to the user
+  if (
+    lower.includes("required") ||
+    lower.includes("invalid") ||
+    lower.includes("duplicate") ||
+    lower.includes("exceeds") ||
+    lower.includes("not belong") ||
+    lower.includes("at least one")
+  ) {
+    return raw;
+  }
+
   return fallback;
 }
 

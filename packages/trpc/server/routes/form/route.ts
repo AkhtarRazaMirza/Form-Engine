@@ -5,6 +5,7 @@ import { generatePath } from "../../utils/path-generator";
 import { getAuthenticationCookie } from "../../utils/cookie";
 import type { TRPCContext } from "../../context";
 import { formService, formFieldService, formSubmissionService, userService } from "../../services";
+import { SubmissionValidationError } from "@repo/services/form-submission";
 import {
     createFormInputModel, createFormOutputModel, listFormsOutputModel,
     createFieldInputModel, createFieldOutputModel,
@@ -179,12 +180,34 @@ export const formRouter = router({
         .input(submitFormInputModel)
         .output(submitFormOutputModel)
         .mutation(async ({ input }) => {
-            const form = await formService.getFormById({ formId: input.formId })
-            if (!form) throw new TRPCError({ code: "NOT_FOUND", message: "This form does not exist" })
-            if (form.status !== 'PUBLISHED')
-                throw new TRPCError({ code: "FORBIDDEN", message: "This form is not accepting responses" })
-
-            return formSubmissionService.submitForm(input)
+            try {
+                return await formSubmissionService.submitForm(input)
+            } catch (err: unknown) {
+                if (err instanceof TRPCError) throw err;
+                if (err instanceof SubmissionValidationError) {
+                    if (err.code === "FORM_NOT_FOUND") {
+                        throw new TRPCError({ code: "NOT_FOUND", message: err.message });
+                    }
+                    if (err.code === "FORM_NOT_PUBLISHED") {
+                        throw new TRPCError({ code: "FORBIDDEN", message: err.message });
+                    }
+                    if (err.code === "PAYLOAD_TOO_LARGE") {
+                        throw new TRPCError({ code: "PAYLOAD_TOO_LARGE", message: err.message });
+                    }
+                    throw new TRPCError({ code: "BAD_REQUEST", message: err.message });
+                }
+                const msg = err instanceof Error ? err.message : "Submission failed";
+                if (msg.includes("does not exist")) {
+                    throw new TRPCError({ code: "NOT_FOUND", message: msg });
+                }
+                if (msg.includes("not accepting responses")) {
+                    throw new TRPCError({ code: "FORBIDDEN", message: msg });
+                }
+                throw new TRPCError({
+                    code: "INTERNAL_SERVER_ERROR",
+                    message: "Something went wrong while saving your submission",
+                });
+            }
         }),
 
     getFormSubmissions: authenticatedProcedure.meta({
