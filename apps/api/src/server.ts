@@ -9,71 +9,70 @@ import cookieParser from 'cookie-parser'
 
 import { serverRouter, createContext } from "@repo/trpc/server";
 
-import { env } from "./env";
+import { env, type ApiEnv } from "./env";
+import { buildCorsAllowlist, createCorsOptions } from "./cors";
 
-export const app = express();
-const openApiDocument = generateOpenApiDocument(serverRouter, {
-  title: "Streamyst OpenAPI",
-  version: "1.0.0",
-  baseUrl: env.BASE_URL.concat("/api"),
-});
+export function createApp(runtimeEnv: ApiEnv = env) {
+  const application = express();
+  const openApiDocument = generateOpenApiDocument(serverRouter, {
+    title: "Streamyst OpenAPI",
+    version: "1.0.0",
+    baseUrl: runtimeEnv.BASE_URL.concat("/api"),
+  });
 
+  const corsAllowlist = buildCorsAllowlist({
+    webOrigin: runtimeEnv.WEB_ORIGIN,
+    allowedOrigins: runtimeEnv.ALLOWED_ORIGINS,
+  });
 
+  application.use(
+    cors(
+      createCorsOptions({
+        allowlist: corsAllowlist,
+        nodeEnv: runtimeEnv.NODE_ENV,
+      }),
+    ),
+  );
 
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
-      const allowed = env.WEB_ORIGIN || process.env.NEXT_PUBLIC_API_URL || "http://localhost:3000";
-      if (
-        origin === allowed ||
-        process.env.NODE_ENV === "development" ||
-        origin.startsWith("http://localhost:") ||
-        origin.endsWith(".vercel.app") ||
-        (process.env.VERCEL_URL && origin === `https://${process.env.VERCEL_URL}`)
-      ) {
-        return callback(null, origin);
-      }
-      return callback(null, allowed);
-    },
-    credentials: true,
-  }),
-);
+  application.use(cookieParser());
 
-app.use(cookieParser())
+  application.use(express.json({ limit: "1mb" }));
 
-app.use(express.json({ limit: "1mb" }));
+  application.get("/", (req, res) => {
+    return res.json({ message: "Streamyst is up and running..." });
+  });
 
-app.get("/", (req, res) => {
-  return res.json({ message: "Streamyst is up and running..." });
-});
+  application.get("/health", (req, res) => {
+    return res.json({ message: "Streamyst server is healthy", healthy: true });
+  });
 
-app.get("/health", (req, res) => {
-  return res.json({ message: "Streamyst server is healthy", healthy: true });
-});
+  logger.debug(`openapi.json: ${runtimeEnv.BASE_URL}/openapi.json`);
+  application.get("/openapi.json", (req, res) => {
+    return res.json(openApiDocument);
+  });
 
-logger.debug(`openapi.json: ${env.BASE_URL}/openapi.json`);
-app.get("/openapi.json", (req, res) => {
-  return res.json(openApiDocument);
-});
+  logger.debug(`docs: ${runtimeEnv.BASE_URL}/docs`);
+  application.use("/docs", apiReference({ url: "/openapi.json" }));
 
-logger.debug(`docs: ${env.BASE_URL}/docs`);
-app.use("/docs", apiReference({ url: "/openapi.json" }));
+  application.use(
+    "/api",
+    createOpenApiExpressMiddleware({
+      router: serverRouter,
+      createContext,
+    }),
+  );
 
-app.use(
-  "/api",
-  createOpenApiExpressMiddleware({
-    router: serverRouter,
-    createContext,
-  }),
-);
+  application.use(
+    "/trpc",
+    trpcExpress.createExpressMiddleware({
+      router: serverRouter,
+      createContext,
+    }),
+  );
 
-app.use(
-  "/trpc",
-  trpcExpress.createExpressMiddleware({
-    router: serverRouter,
-    createContext,
-  }),
-);
+  return application;
+}
+
+export const app = createApp();
 
 export default app;
