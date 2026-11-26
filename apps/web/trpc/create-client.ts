@@ -30,6 +30,8 @@ function getBaseUrl(): string {
   return "http://localhost:8000";
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+
 export const createTRPCHttpBatchClientClient = (opts?: CreateTRPCHttpBatchClientClientOpts) => {
   const c = opts?.enableStreaming ? httpBatchStreamLink : httpLink;
 
@@ -42,10 +44,37 @@ export const createTRPCHttpBatchClientClient = (opts?: CreateTRPCHttpBatchClient
 
   return c({
     url,
-    fetch(url, options) {
-      return fetch(url, {
+    fetch(requestUrl, options) {
+      if (typeof AbortController === "undefined") {
+        return fetch(requestUrl, {
+          ...options,
+          credentials: "include",
+        });
+      }
+
+      const controller = new AbortController();
+      const upstreamSignal = options?.signal;
+      const onUpstreamAbort = () => controller.abort();
+
+      if (upstreamSignal) {
+        if (upstreamSignal.aborted) {
+          controller.abort();
+        } else {
+          upstreamSignal.addEventListener("abort", onUpstreamAbort, { once: true });
+        }
+      }
+
+      const timeoutId = globalThis.setTimeout(() => {
+        controller.abort();
+      }, DEFAULT_REQUEST_TIMEOUT_MS);
+
+      return fetch(requestUrl, {
         ...options,
+        signal: controller.signal,
         credentials: "include",
+      }).finally(() => {
+        globalThis.clearTimeout(timeoutId);
+        upstreamSignal?.removeEventListener("abort", onUpstreamAbort);
       });
     },
   });

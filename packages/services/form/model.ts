@@ -22,11 +22,28 @@ export type GetFormByIdInputType = z.infer<typeof getFormByIdInput>
 
 export const formStatusEnum = z.enum(['DRAFT', 'PUBLISHED'])
 
+export const expectedUpdatedAtSchema = z
+    .union([
+        z.date(),
+        z.string().refine((val) => !Number.isNaN(Date.parse(val)), {
+            message: 'Invalid expectedUpdatedAt timestamp',
+        }),
+    ])
+    .nullable()
+    .optional()
+    .describe('Optional optimistic concurrency timestamp from last known server state')
+
 export const updateFormInput = z.object({
     formId: z.string().uuid().describe('UUID of the form to update'),
-    title: z.string().max(55).optional().describe('Updated title'),
+    title: z
+        .string()
+        .max(55)
+        .refine((val) => val.trim().length > 0, { message: 'Title cannot be empty' })
+        .optional()
+        .describe('Updated title'),
     description: z.string().max(300).nullable().optional().describe('Updated description'),
     status: formStatusEnum.optional().describe('Updated publication status'),
+    expectedUpdatedAt: expectedUpdatedAtSchema,
 })
 
 export type UpdateFormInputType = z.infer<typeof updateFormInput>

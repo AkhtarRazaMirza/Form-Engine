@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { use } from "react";
+import { useRouter } from "next/navigation";
 import {
   DndContext,
   KeyboardSensor,
@@ -35,7 +36,7 @@ import {
   AlertDialogTitle,
 } from "~/components/ui/alert-dialog";
 import { ErrorState } from "~/components/primitives/layout";
-import { BuilderTopBar, type SaveState } from "~/components/builder/top-bar";
+import { BuilderTopBar } from "~/components/builder/top-bar";
 import { FieldPalette } from "~/components/builder/field-palette";
 import { FieldBlock, type BuilderField } from "~/components/builder/field-block";
 import { FieldInspector, type FieldPatch } from "~/components/builder/field-inspector";
@@ -44,148 +45,191 @@ import {
   useDeleteField,
   useGetFields,
   useGetForm,
-  useReorderFields,
-  useUpdateField,
   useUpdateForm,
 } from "~/hooks/api/form";
-import { FIELD_TYPES, FIELD_TYPE_META, byFieldIndex, type FieldType } from "~/lib/field-types";
+import { useBuilderAutosave } from "~/hooks/use-builder-autosave";
+import { FIELD_TYPES, FIELD_TYPE_META, type FieldType } from "~/lib/field-types";
 import { mapActionError } from "~/lib/errors";
 
 export default function FormBuilderPage({ params }: { params: Promise<{ id: string }> }) {
   const { id: formId } = use(params);
+  const router = useRouter();
 
   const { form, isLoading: formLoading, error: formError } = useGetForm(formId);
   const { fields, isLoading: fieldsLoading } = useGetFields(formId);
 
   const { createFieldAsync } = useCreateField(formId);
-  const { updateFieldAsync } = useUpdateField(formId);
   const { deleteFieldAsync } = useDeleteField(formId);
-  const { reorderFieldsAsync } = useReorderFields(formId);
   const { updateFormAsync, isPending: formSaving } = useUpdateForm(formId);
+
+  const {
+    snapshot,
+    queueFormPatch,
+    queueFieldPatch,
+    queueReorder,
+    cancelFieldPending,
+    flush,
+    retry,
+    runExclusive,
+    registerCreatedField,
+    registerDeletedField,
+    resolveConflictKeepMine,
+    resolveConflictUseServer,
+    reloadFromServer,
+  } = useBuilderAutosave({
+    formId,
+    form,
+    formLoading,
+    formError,
+    fields,
+    fieldsLoading,
+  });
 
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = React.useState<BuilderField | null>(null);
   const [paletteOpen, setPaletteOpen] = React.useState(false);
   const [inspectorOpen, setInspectorOpen] = React.useState(false);
-  const [saveState, setSaveState] = React.useState<SaveState>("saved");
   const [busy, setBusy] = React.useState(false);
 
-  // Local order lets a drag settle instantly; the server call reconciles after.
-  const [order, setOrder] = React.useState<string[] | null>(null);
-
-  const sortedFields = React.useMemo<BuilderField[]>(() => {
-    const list = [...(fields ?? [])].sort(byFieldIndex) as BuilderField[];
-    if (!order) return list;
-
-    const byId = new Map(list.map((field) => [field.id, field]));
-    const arranged = order.map((id) => byId.get(id)).filter(Boolean) as BuilderField[];
-    // Anything created since the drag still needs to appear.
-    const extras = list.filter((field) => !order.includes(field.id));
-    return [...arranged, ...extras];
-  }, [fields, order]);
-
+  const displayForm = snapshot.form ?? form ?? null;
+  const sortedFields = snapshot.fields as BuilderField[];
   const selected = sortedFields.find((field) => field.id === selectedId) ?? null;
-
-  const track = React.useCallback(async <T,>(action: () => Promise<T>, message: string) => {
-    setSaveState("saving");
-    try {
-      const result = await action();
-      setSaveState("saved");
-      return result;
-    } catch (error) {
-      setSaveState("error");
-      toast.error(mapActionError(error, message));
-      return null;
-    }
-  }, []);
+  const invalidFieldSet = React.useMemo(
+    () => new Set(snapshot.invalidFieldIds),
+    [snapshot.invalidFieldIds],
+  );
 
   const addField = React.useCallback(
     async (type: FieldType) => {
       setBusy(true);
-      const created = await track(
-        () =>
+      try {
+        const label = FIELD_TYPE_META[type].defaultLabel;
+        const created = await runExclusive(() =>
           createFieldAsync({
             formId,
-            label: FIELD_TYPE_META[type].defaultLabel,
+            label,
             type,
             isRequired: false,
           }),
-        "Couldn't add the field.",
-      );
-      setBusy(false);
-
-      if (created) {
-        setOrder(null);
-        setSelectedId(created.id);
-        setPaletteOpen(false);
+        );
+        if (created) {
+          registerCreatedField(
+            {
+              id: created.id,
+              label,
+              labelKey: created.labelKey,
+              type,
+              description: null,
+              placeholder: null,
+              isRequired: false,
+              index: created.index,
+              updatedAt: created.updatedAt ?? null,
+            },
+            created.formUpdatedAt,
+          );
+          setSelectedId(created.id);
+          setPaletteOpen(false);
+        }
+      } catch (error) {
+        toast.error(mapActionError(error, "Couldn't add the field."));
+      } finally {
+        setBusy(false);
       }
     },
-    [createFieldAsync, formId, track],
+    [createFieldAsync, formId, registerCreatedField, runExclusive],
   );
 
   const patchField = React.useCallback(
-    (fieldId: string, patch: FieldPatch) => {
-      void track(() => updateFieldAsync({ fieldId, ...patch }), "Couldn't save that change.");
+    (fieldId: string, patch: FieldPatch, immediate = false) => {
+      queueFieldPatch(fieldId, patch, { immediate });
     },
-    [track, updateFieldAsync],
+    [queueFieldPatch],
   );
 
   const removeField = React.useCallback(
     async (field: BuilderField) => {
-      const done = await track(
-        () => deleteFieldAsync({ fieldId: field.id }),
-        "Couldn't delete the field.",
-      );
-      if (done) {
-        setOrder(null);
-        setSelectedId((current) => (current === field.id ? null : current));
-        setInspectorOpen(false);
-        toast.success(`"${field.label}" deleted`);
+      cancelFieldPending(field.id);
+      try {
+        const done = await runExclusive(() => deleteFieldAsync({ fieldId: field.id }));
+        if (done) {
+          registerDeletedField(field.id, done.formUpdatedAt);
+          setSelectedId((current) => (current === field.id ? null : current));
+          setInspectorOpen(false);
+          toast.success(`"${field.label}" deleted`);
+        }
+      } catch (error) {
+        toast.error(mapActionError(error, "Couldn't delete the field."));
       }
     },
-    [deleteFieldAsync, track],
+    [cancelFieldPending, deleteFieldAsync, registerDeletedField, runExclusive],
   );
 
   const duplicateField = React.useCallback(
     async (field: BuilderField) => {
-      const created = await track(
-        () =>
+      try {
+        const label = `${field.label} (copy)`.slice(0, 100);
+        const type = field.type as FieldType;
+        const created = await runExclusive(() =>
           createFieldAsync({
             formId,
-            label: `${field.label} (copy)`.slice(0, 100),
-            type: field.type as FieldType,
+            label,
+            type,
             description: field.description ?? undefined,
             placeholder: field.placeholder ?? undefined,
             isRequired: field.isRequired,
           }),
-        "Couldn't duplicate the field.",
-      );
-      if (created) {
-        setOrder(null);
-        setSelectedId(created.id);
+        );
+        if (created) {
+          registerCreatedField(
+            {
+              id: created.id,
+              label,
+              labelKey: created.labelKey,
+              type,
+              description: field.description ?? null,
+              placeholder: field.placeholder ?? null,
+              isRequired: field.isRequired,
+              index: created.index,
+              updatedAt: created.updatedAt ?? null,
+            },
+            created.formUpdatedAt,
+          );
+          setSelectedId(created.id);
+        }
+      } catch (error) {
+        toast.error(mapActionError(error, "Couldn't duplicate the field."));
       }
     },
-    [createFieldAsync, formId, track],
+    [createFieldAsync, formId, registerCreatedField, runExclusive],
   );
 
   const renameForm = React.useCallback(
     (title: string) => {
-      void track(() => updateFormAsync({ formId, title }), "Couldn't rename the form.");
+      queueFormPatch({ title }, { immediate: true });
     },
-    [formId, track, updateFormAsync],
+    [queueFormPatch],
   );
 
   const togglePublish = React.useCallback(async () => {
-    if (!form) return;
-    const next = form.status === "PUBLISHED" ? "DRAFT" : "PUBLISHED";
-    const done = await track(
-      () => updateFormAsync({ formId, status: next }),
-      "Couldn't change the form status.",
-    );
-    if (done) {
-      toast.success(next === "PUBLISHED" ? "Form is live" : "Form unpublished");
+    if (!displayForm) return;
+    const next = displayForm.status === "PUBLISHED" ? "DRAFT" : "PUBLISHED";
+    try {
+      const done = await runExclusive(() =>
+        updateFormAsync({
+          formId,
+          status: next,
+          expectedUpdatedAt: displayForm.updatedAt
+            ? new Date(displayForm.updatedAt).toISOString()
+            : null,
+        }),
+      );
+      if (done) {
+        toast.success(next === "PUBLISHED" ? "Form is live" : "Form unpublished");
+      }
+    } catch (error) {
+      toast.error(mapActionError(error, "Couldn't change the form status."));
     }
-  }, [form, formId, track, updateFormAsync]);
+  }, [displayForm, formId, runExclusive, updateFormAsync]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -203,17 +247,9 @@ export default function FormBuilderPage({ params }: { params: Promise<{ id: stri
       if (from < 0 || to < 0) return;
 
       const next = arrayMove(ids, from, to);
-      setOrder(next);
-
-      void track(
-        () => reorderFieldsAsync({ formId, orderedFieldIds: next }),
-        "Couldn't save the new order.",
-      ).then((result) => {
-        // Drop the optimistic order so the refetch becomes the source of truth.
-        if (result) setOrder(null);
-      });
+      queueReorder(next, { immediate: true });
     },
-    [formId, reorderFieldsAsync, sortedFields, track],
+    [queueReorder, sortedFields],
   );
 
   // Keyboard workflow. Ignored while typing so shortcuts never eat input.
@@ -228,10 +264,16 @@ export default function FormBuilderPage({ params }: { params: Promise<{ id: stri
       const mod = event.metaKey || event.ctrlKey;
 
       if (mod && event.key.toLowerCase() === "s") {
-        // Everything already autosaves; acknowledge the habit rather than
-        // letting the browser open its own save dialog.
         event.preventDefault();
-        toast.success("Changes are saved automatically");
+        if (snapshot.hasUnsavedChanges || snapshot.saveState === "error") {
+          void retry().then((result) => {
+            if (result.ok) {
+              toast.success("Changes saved");
+            }
+          });
+        } else {
+          toast.success("All changes are saved");
+        }
         return;
       }
 
@@ -283,7 +325,17 @@ export default function FormBuilderPage({ params }: { params: Promise<{ id: stri
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [addField, duplicateField, formId, selected, selectedId, sortedFields]);
+  }, [
+    addField,
+    duplicateField,
+    formId,
+    retry,
+    selected,
+    selectedId,
+    snapshot.hasUnsavedChanges,
+    snapshot.saveState,
+    sortedFields,
+  ]);
 
   if (formError || (!formLoading && !form)) {
     return (
@@ -303,12 +355,19 @@ export default function FormBuilderPage({ params }: { params: Promise<{ id: stri
 
   return (
     <div className="flex h-dvh flex-col">
-      {form ? (
+      {displayForm ? (
         <BuilderTopBar
           formId={formId}
-          title={form.title}
-          status={form.status}
-          saveState={saveState}
+          title={displayForm.title}
+          status={displayForm.status}
+          saveState={snapshot.saveState}
+          saveError={snapshot.error}
+          isRetrying={snapshot.isRetrying}
+          onRetry={() => void retry()}
+          onReload={() => void reloadFromServer()}
+          onKeepMine={() => void resolveConflictKeepMine()}
+          onUseServer={() => void resolveConflictUseServer()}
+          onSignIn={() => router.push("/login")}
           fieldCount={sortedFields.length}
           onRename={renameForm}
           onTogglePublish={togglePublish}
@@ -335,11 +394,11 @@ export default function FormBuilderPage({ params }: { params: Promise<{ id: stri
           }}
         >
           <div className="mx-auto w-full max-w-[680px] px-4 py-8 md:px-6 md:py-10">
-            {form && (
+            {displayForm && (
               <div className="mb-6 border-b border-hairline pb-5">
-                <h2 className="display text-[22px] leading-tight text-ink">{form.title}</h2>
-                {form.description && (
-                  <p className="mt-1.5 text-sm leading-relaxed text-ink-3">{form.description}</p>
+                <h2 className="display text-[22px] leading-tight text-ink">{displayForm.title}</h2>
+                {displayForm.description && (
+                  <p className="mt-1.5 text-sm leading-relaxed text-ink-3">{displayForm.description}</p>
                 )}
               </div>
             )}
@@ -421,8 +480,10 @@ export default function FormBuilderPage({ params }: { params: Promise<{ id: stri
             <FieldInspector
               key={selected.id}
               field={selected}
-              onPatch={(patch) => patchField(selected.id, patch)}
+              onPatch={(patch, immediate) => patchField(selected.id, patch, immediate)}
+              onFlush={() => void flush()}
               onDelete={() => setPendingDelete(selected)}
+              labelInvalid={invalidFieldSet.has(selected.id)}
             />
           ) : (
             <div className="flex h-full flex-col items-center justify-center px-6 text-center">
@@ -459,8 +520,10 @@ export default function FormBuilderPage({ params }: { params: Promise<{ id: stri
             <FieldInspector
               key={selected.id}
               field={selected}
-              onPatch={(patch) => patchField(selected.id, patch)}
+              onPatch={(patch, immediate) => patchField(selected.id, patch, immediate)}
+              onFlush={() => void flush()}
               onDelete={() => setPendingDelete(selected)}
+              labelInvalid={invalidFieldSet.has(selected.id)}
               variant="sheet"
             />
           )}

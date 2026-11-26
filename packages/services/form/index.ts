@@ -1,4 +1,4 @@
-import { db, eq, asc, desc, and, sql } from '@repo/database'
+import { db, eq, asc, desc, and, isNull, sql } from '@repo/database'
 import { formsTable } from '@repo/database/models/form'
 import { formFieldsTable } from '@repo/database/models/form-field'
 import { formSubmissionTable } from '@repo/database/models/form-submission'
@@ -12,6 +12,23 @@ import {
     type GetDashboardStatsInputType, getDashboardStatsInput,
     type GetRecentSubmissionsInputType, getRecentSubmissionsInput,
 } from './model'
+
+export type FormServiceErrorCode = 'BAD_REQUEST' | 'NOT_FOUND' | 'CONFLICT'
+
+export class FormServiceError extends Error {
+    public readonly code: FormServiceErrorCode
+
+    constructor(code: FormServiceErrorCode, message: string) {
+        super(message)
+        this.name = 'FormServiceError'
+        this.code = code
+    }
+}
+
+function parseExpectedTimestamp(value: Date | string | null): Date | null {
+    if (value === null) return null
+    return value instanceof Date ? value : new Date(value)
+}
 
 /** Most-recently-touched first. `updated_at` is null until a row is first updated. */
 const recencyOrder = sql`coalesce(${formsTable.updatedAt}, ${formsTable.createdAt}) desc nulls last`
@@ -83,6 +100,7 @@ class FormService {
                     placeholder: formFieldsTable.placeholder,
                     isRequired: formFieldsTable.isRequired,
                     index: formFieldsTable.index,
+                    updatedAt: formFieldsTable.updatedAt,
                 },
             })
             .from(formsTable)
@@ -101,24 +119,54 @@ class FormService {
     }
 
     public async updateForm(payload: UpdateFormInputType) {
-        const { formId, ...updates } = await updateFormInput.parseAsync(payload)
+        const { formId, expectedUpdatedAt, ...updates } = await updateFormInput.parseAsync(payload)
 
         const patch: Partial<typeof formsTable.$inferInsert> = {}
         if (updates.title !== undefined) patch.title = updates.title
-        if ('description' in updates) patch.description = updates.description ?? null
+        if (updates.description !== undefined) patch.description = updates.description
         if (updates.status !== undefined) patch.status = updates.status
 
-        if (Object.keys(patch).length === 0) throw new Error(`No fields provided to update`)
+        if (Object.keys(patch).length === 0) {
+            throw new FormServiceError('BAD_REQUEST', 'No fields provided to update')
+        }
+
+        const expectedDate = expectedUpdatedAt !== undefined
+            ? parseExpectedTimestamp(expectedUpdatedAt)
+            : undefined
+
+        patch.updatedAt = new Date(
+            Math.max(Date.now(), expectedDate ? expectedDate.getTime() + 1 : 0)
+        )
+
+        const whereClause = expectedDate === undefined
+            ? eq(formsTable.id, formId)
+            : expectedDate === null
+                ? and(eq(formsTable.id, formId), isNull(formsTable.updatedAt))
+                : and(eq(formsTable.id, formId), eq(formsTable.updatedAt, expectedDate))
 
         const result = await db
             .update(formsTable)
             .set(patch)
-            .where(eq(formsTable.id, formId))
-            .returning({ id: formsTable.id })
+            .where(whereClause)
+            .returning({ id: formsTable.id, updatedAt: formsTable.updatedAt })
 
-        if (!result || result.length === 0) throw new Error(`Form with ID ${formId} does not exist`)
+        if (!result || result.length === 0) {
+            if (expectedDate !== undefined) {
+                const exists = await db
+                    .select({ id: formsTable.id })
+                    .from(formsTable)
+                    .where(eq(formsTable.id, formId))
+                if (exists.length > 0) {
+                    throw new FormServiceError(
+                        'CONFLICT',
+                        'This form was modified elsewhere. Refresh to load the latest version.'
+                    )
+                }
+            }
+            throw new FormServiceError('NOT_FOUND', `Form with ID ${formId} does not exist`)
+        }
 
-        return { id: result[0]!.id }
+        return { id: result[0]!.id, updatedAt: result[0]!.updatedAt }
     }
 
     public async deleteForm(payload: DeleteFormInputType) {

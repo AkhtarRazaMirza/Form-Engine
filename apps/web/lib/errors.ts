@@ -78,6 +78,9 @@ export function mapSignInError(error: unknown): MappedError {
 
 /** Generic surface for mutations elsewhere in the app (forms, fields, profile). */
 export function mapActionError(error: unknown, fallback = GENERIC): string {
+  if (error instanceof Error && error.name === "AutosavePrerequisiteError" && error.message) {
+    return error.message;
+  }
   const raw = messageOf(error);
   if (!raw) return fallback;
 

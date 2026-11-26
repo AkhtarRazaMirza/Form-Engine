@@ -36,6 +36,7 @@ const formFieldObject = z.object({
     placeholder: z.string().nullable().optional(),
     isRequired: z.boolean(),
     index: z.string().describe('Fractional index for ordering'),
+    updatedAt: z.date().nullable().optional().describe('Last updated timestamp'),
 })
 
 export const createFieldInputModel = z.object({
@@ -51,19 +52,36 @@ export const createFieldOutputModel = z.object({
     id: z.string(),
     labelKey: z.string(),
     index: z.string(),
+    updatedAt: z.date().nullable().optional(),
+    formUpdatedAt: z.date().nullable().optional(),
 })
+
+const expectedUpdatedAtInput = z
+    .string()
+    .refine((val) => !Number.isNaN(Date.parse(val)), {
+        message: 'Invalid expectedUpdatedAt timestamp',
+    })
+    .nullable()
+    .optional()
+    .describe('Optional optimistic concurrency timestamp from last known server state')
 
 export const updateFieldInputModel = z.object({
     fieldId: z.string().uuid().describe('UUID of the field to update'),
-    label: z.string().max(100).optional(),
+    label: z
+        .string()
+        .max(100)
+        .refine((val) => val.trim().length > 0, { message: 'Label cannot be empty' })
+        .optional(),
     type: fieldTypeEnum.optional(),
     description: z.string().nullable().optional(),
     placeholder: z.string().nullable().optional(),
     isRequired: z.boolean().optional(),
+    expectedUpdatedAt: expectedUpdatedAtInput,
 })
 
 export const updateFieldOutputModel = z.object({
     id: z.string(),
+    updatedAt: z.date().nullable().optional(),
 })
 
 export const deleteFieldInputModel = z.object({
@@ -72,6 +90,7 @@ export const deleteFieldInputModel = z.object({
 
 export const deleteFieldOutputModel = z.object({
     id: z.string(),
+    formUpdatedAt: z.date().nullable().optional(),
 })
 
 export const getFieldsInputModel = z.object({
@@ -125,13 +144,20 @@ export const getFormSubmissionsOutputModel = z.array(
 
 export const updateFormInputModel = z.object({
     formId: z.string().uuid().describe('UUID of the form to update'),
-    title: z.string().max(55).optional().describe('Updated title'),
+    title: z
+        .string()
+        .max(55)
+        .refine((val) => val.trim().length > 0, { message: 'Title cannot be empty' })
+        .optional()
+        .describe('Updated title'),
     description: z.string().max(300).nullable().optional().describe('Updated description'),
     status: formStatusEnum.optional().describe('Updated publication status'),
+    expectedUpdatedAt: expectedUpdatedAtInput,
 })
 
 export const updateFormOutputModel = z.object({
     id: z.string(),
+    updatedAt: z.date().nullable().optional(),
 })
 
 export const deleteFormInputModel = z.object({
@@ -153,10 +179,12 @@ export const duplicateFormOutputModel = z.object({
 export const reorderFieldsInputModel = z.object({
     formId: z.string().uuid().describe('UUID of the form'),
     orderedFieldIds: z.array(z.string().uuid()).min(1).describe('Every field id of the form, in the desired order'),
+    expectedUpdatedAt: expectedUpdatedAtInput,
 })
 
 export const reorderFieldsOutputModel = z.object({
     ok: z.boolean(),
+    updatedAt: z.date().nullable().optional(),
 })
 
 export const getDashboardStatsOutputModel = z.object({
