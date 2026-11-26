@@ -14,6 +14,8 @@ import { buildCorsAllowlist, createCorsOptions } from "./cors";
 
 export function createApp(runtimeEnv: ApiEnv = env) {
   const application = express();
+  application.set("trust proxy", runtimeEnv.TRUST_PROXY);
+
   const openApiDocument = generateOpenApiDocument(serverRouter, {
     title: "Streamyst OpenAPI",
     version: "1.0.0",

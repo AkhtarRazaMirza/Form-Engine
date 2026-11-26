@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { parseAllowedOriginsList, parseStrictOrigin } from "./cors";
+import { parseTrustProxy } from "./proxy";
 
 const optionalOriginSchema = z
   .string()
@@ -32,6 +33,21 @@ const allowedOriginsSchema = z
     }
   });
 
+const trustProxySchema = z
+  .string()
+  .optional()
+  .transform((val, ctx) => {
+    try {
+      return parseTrustProxy(val);
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: err instanceof Error ? err.message : "Invalid TRUST_PROXY",
+      });
+      return z.NEVER;
+    }
+  });
+
 const envSchema = z.object({
   PORT: z.string().optional(),
   NODE_ENV: z.enum(["development", "prod", "production"]).default("development"),
@@ -39,6 +55,8 @@ const envSchema = z.object({
   WEB_ORIGIN: optionalOriginSchema,
   /** Comma-separated list of additional exact allowed CORS origins (e.g. "https://app.example.com,https://admin.example.com"). */
   ALLOWED_ORIGINS: allowedOriginsSchema,
+  /** Reverse proxy trust setting: "false", "0", or integer hop count 1..5. Defaults safely to false. */
+  TRUST_PROXY: trustProxySchema,
 });
 
 export function createEnv(env: NodeJS.ProcessEnv) {
