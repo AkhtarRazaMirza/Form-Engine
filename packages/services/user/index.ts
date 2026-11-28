@@ -1,7 +1,11 @@
 import * as JWT from 'jsonwebtoken'
 import { db, eq, and } from '@repo/database'
 import { usersTable } from '@repo/database/models/user'
-import { logger } from '@repo/logger'
+import {
+    logger,
+    isDevelopmentRuntime as isConfirmedDevelopmentRuntime,
+    getSafeErrorMetadata,
+} from '@repo/logger'
 import {
     type CreateUserWithEmailAndPasswordInputType,
     type GenerateUserTokenPayloadType,
@@ -29,6 +33,14 @@ function sanitizeEmailForLog(email: string): string {
     const [local, domain] = parts
     const masked = local!.length <= 2 ? '*'.repeat(local!.length) : `${local![0]}***${local![local!.length - 1]}`
     return `${masked}@${domain}`
+}
+
+/**
+ * Only treat the runtime as development when explicitly and reliably confirmed.
+ * Delegates to the shared @repo/logger helper with startup env.NODE_ENV.
+ */
+function isUserServiceDevelopmentRuntime(): boolean {
+    return isConfirmedDevelopmentRuntime({ startupNodeEnv: env.NODE_ENV })
 }
 
 const JWT_ALGORITHM = 'HS256' as const
@@ -213,9 +225,14 @@ class UserService {
                 if (upgradeError instanceof Error && upgradeError.message === 'Invalid email address or password') {
                     throw upgradeError
                 }
+                const errorMeta = getSafeErrorMetadata(upgradeError)
                 logger.error('Failed transparent upgrade of password hash, aborting sign-in', {
+                    event: 'password_upgrade_db_error',
                     userId: existingUser.id,
-                    error: upgradeError instanceof Error ? upgradeError.message : String(upgradeError),
+                    ...errorMeta,
+                    ...(isUserServiceDevelopmentRuntime() && upgradeError instanceof Error
+                        ? { errorMessage: upgradeError.message }
+                        : {}),
                 })
                 throw new Error('Authentication failed due to database error. Please try again.')
             }
@@ -252,9 +269,14 @@ class UserService {
                 if (checkError instanceof Error && checkError.message === 'Invalid email address or password') {
                     throw checkError
                 }
+                const errorMeta = getSafeErrorMetadata(checkError)
                 logger.error('Database error during credential confirmation, aborting sign-in', {
+                    event: 'credential_confirmation_db_error',
                     userId: existingUser.id,
-                    error: checkError instanceof Error ? checkError.message : String(checkError),
+                    ...errorMeta,
+                    ...(isUserServiceDevelopmentRuntime() && checkError instanceof Error
+                        ? { errorMessage: checkError.message }
+                        : {}),
                 })
                 throw new Error('Authentication failed due to database error. Please try again.')
             }

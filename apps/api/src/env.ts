@@ -87,6 +87,7 @@ function parseOptionalPositiveInt(
 const envSchema = z.object({
   PORT: z.string().optional(),
   NODE_ENV: z.enum(["development", "prod", "production"]).default("development"),
+  VERCEL_ENV: z.string().optional(),
   BASE_URL: z.string().default("http://localhost:8000"),
   WEB_ORIGIN: optionalOriginSchema,
   /** Comma-separated list of additional exact allowed CORS origins (e.g. "https://app.example.com,https://admin.example.com"). */
@@ -220,6 +221,7 @@ export function createEnv(rawEnv: NodeJS.ProcessEnv) {
   return {
     PORT: parsed.PORT,
     NODE_ENV: parsed.NODE_ENV,
+    VERCEL_ENV: parsed.VERCEL_ENV,
     BASE_URL: parsed.BASE_URL,
     WEB_ORIGIN: parsed.WEB_ORIGIN,
     ALLOWED_ORIGINS: parsed.ALLOWED_ORIGINS,

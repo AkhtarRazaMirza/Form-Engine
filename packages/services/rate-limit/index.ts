@@ -1,5 +1,5 @@
 import { db, sql } from "@repo/database";
-import { logger } from "@repo/logger";
+import { getSafeErrorMetadata, logger } from "@repo/logger";
 
 export interface RateLimitCheckInput {
   bucketKey: string;
@@ -584,8 +584,7 @@ export class PostgresRateLimitStore implements RateLimitStore {
     if (this.hitCounter % this.cleanupIntervalHits !== 0) return;
 
     const cleanupPromise = this.cleanupExpired(this.cleanupBatchSize).catch((err: unknown) => {
-      const errorName = err instanceof Error ? err.name : typeof err;
-      logger.warn("Rate-limit expired bucket cleanup failed", { errorName });
+      logger.warn("Rate-limit expired bucket cleanup failed", getSafeErrorMetadata(err));
       return 0;
     });
 

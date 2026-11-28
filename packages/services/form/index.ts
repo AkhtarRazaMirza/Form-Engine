@@ -182,7 +182,7 @@ class FormService {
                 .where(eq(formsTable.id, formId))
                 .returning({ id: formsTable.id })
 
-            if (!result || result.length === 0) throw new Error(`Form with ID ${formId} does not exist`)
+            if (!result || result.length === 0) throw new FormServiceError('NOT_FOUND', `Form with ID ${formId} does not exist`)
 
             return { id: result[0]!.id }
         })
@@ -192,7 +192,7 @@ class FormService {
         const { formId, createdBy } = await duplicateFormInput.parseAsync(payload)
 
         const source = await this.getFormById({ formId })
-        if (!source) throw new Error(`Form with ID ${formId} does not exist`)
+        if (!source) throw new FormServiceError('NOT_FOUND', `Form with ID ${formId} does not exist`)
 
         // `title` is varchar(55); keep the suffix from overflowing the column.
         const suffix = ' (copy)'

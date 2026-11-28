@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
+import { getSafeErrorMetadata } from "@repo/logger";
 import { userService } from "../../services";
 import { authenticatedProcedure, publicProcedure, router } from "../../trpc";
 import { clearAuthenticationCookie, getAuthenticationCookie, setAuthenticationCookie } from "../../utils/cookie";
@@ -113,11 +114,7 @@ export const authRouter = router({
 
         // All other unexpected errors (including unexpected TRPCError instances, SQL errors, connection failures)
         // are converted into a sanitized INTERNAL_SERVER_ERROR.
-        const errorName = error instanceof Error ? error.name : typeof error;
-        const errorCode =
-          typeof error === "object" && error !== null && "code" in error
-            ? String((error as { code: unknown }).code)
-            : undefined;
+        const { errorName, errorCode } = getSafeErrorMetadata(error);
 
         console.error("[Auth] Registration failed due to internal error", {
           event: "registration_failure",
@@ -146,14 +143,24 @@ export const authRouter = router({
     .mutation(async ({ input, ctx }) => {
       const { email, password } = input
 
-      const { id, token } = await userService.signInUserWithEmailAndPassword({
-        email, password
-      })
+      try {
+        const { id, token } = await userService.signInUserWithEmailAndPassword({
+          email, password
+        })
 
-      setAuthenticationCookie(ctx, token)
+        setAuthenticationCookie(ctx, token)
 
-      return {
-        id
+        return {
+          id
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message === "Invalid email address or password") {
+          throw new TRPCError({
+            code: "UNAUTHORIZED",
+            message: err.message,
+          })
+        }
+        throw err
       }
     }),
 

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { getErrorShape, TRPCError } from "@trpc/server";
 import {
   createTRPCProxyClient,
   createTRPCUntypedClient,
@@ -11,8 +12,19 @@ import {
 } from "@trpc/client";
 import express, { type Request } from "express";
 import type { ServerRouter } from "../../client";
+import {
+  GENERIC_INTERNAL_ERROR_MESSAGE,
+  runWithRuntimeNodeEnv,
+  serverRouter,
+} from "../index";
 import { AUTHENTICATION_COOKIE_NAME } from "./cookie";
 import { formService, userService, formSubmissionService } from "../services";
+import {
+  getSafeErrorCode,
+  getSafeErrorMetadata,
+  getSafeErrorName,
+  logger,
+} from "../../../../packages/logger";
 import { createEnv, type ApiEnv } from "../../../../apps/api/src/env";
 import { createApp } from "../../../../apps/api/src/server";
 import {
@@ -27,6 +39,8 @@ import {
   RateLimitKeyBuilder,
   buildPolicyConfig,
   extractProcedureInput,
+  inspectCanonicalProcedurePath,
+  resolveCanonicalProcedure,
   type RateLimitStore,
 } from "../../../../apps/api/src/rate-limit";
 import {
@@ -45,6 +59,7 @@ async function withRateLimitedServer<T>(
   opts: {
     envOverrides?: Record<string, string | undefined>;
     store?: RateLimitStore;
+    createContext?: NonNullable<Parameters<typeof createApp>[1]>["createContext"];
   },
   fn: (baseUrl: string, store: RateLimitStore) => Promise<T>,
 ): Promise<T> {
@@ -63,7 +78,7 @@ async function withRateLimitedServer<T>(
     ...opts.envOverrides,
   } as NodeJS.ProcessEnv);
 
-  const app = createApp(testEnv, { rateLimit: { store } });
+  const app = createApp(testEnv, { rateLimit: { store }, createContext: opts.createContext });
   const server = http.createServer(app);
 
   await new Promise<void>((resolve) => {
@@ -1448,4 +1463,1322 @@ test("PostgresRateLimitStore enforces operation deadline across hung transaction
   assert.ok(executedStatements[0]?.includes("set_config('lock_timeout'"));
   assert.ok(executedStatements[0]?.includes("set_config('statement_timeout'"));
   assert.ok(executedStatements[1]?.includes("DELETE FROM rate_limit_buckets"));
+});
+
+test("22. Canonical procedure resolution decodes single-segment encodings and rejects malformed/nested/double-encoded tRPC paths", () => {
+  // Single-pass valid percent encoding resolves to the canonical procedure
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("trpc", "POST", "/auth.signInUserWithEmailAndPasswor%64"),
+    { status: "matched", procedure: "auth.signInUserWithEmailAndPassword" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("trpc", "GET", "/form.%67etForm"),
+    { status: "matched", procedure: "form.getForm" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("trpc", "POST", "/form.sub%6ditForm"),
+    { status: "matched", procedure: "form.submitForm" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("trpc", "POST", "/form.dupl%69cateForm"),
+    { status: "matched", procedure: "form.duplicateForm" },
+  );
+
+  // Unknown valid single-segment procedure remains unmatched (counts apiGeneral, hits tRPC 404)
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("trpc", "GET", "/unknown.procedur%65"),
+    { status: "unmatched" },
+  );
+  assert.equal(resolveCanonicalProcedure("trpc", "GET", "/unknown.procedur%65"), null);
+
+  // Malformed encodings, encoded path separators, nested segments, trailing slashes, and double encodings are rejected
+  const malformedTrpcPaths = [
+    "/auth.signInUserWithEmailAndPassword%ZZ",
+    "/auth.signInUserWithEmailAndPassword%2",
+    "/auth.signInUserWithEmailAndPasswor%2564",
+    "/prefix/auth.signInUserWithEmailAndPassword",
+    "//auth.signInUserWithEmailAndPassword",
+    "/auth.signInUserWithEmailAndPassword/",
+    "/auth%2fsignInUserWithEmailAndPassword",
+    "/auth%2FsignInUserWithEmailAndPassword",
+    "/auth%5csignInUserWithEmailAndPassword",
+    "/auth\\signInUserWithEmailAndPassword",
+    "/auth.signOut%0a",
+    "/auth.signOut%20",
+    "/auth.signOut\0",
+  ];
+  for (const path of malformedTrpcPaths) {
+    assert.deepEqual(
+      inspectCanonicalProcedurePath("trpc", "POST", path),
+      { status: "malformed" },
+      `Expected malformed status for ${path}`,
+    );
+    assert.equal(resolveCanonicalProcedure("trpc", "POST", path), null);
+  }
+
+  // Canonical, lowercase, and mixed-case OpenAPI routing resolves identically; wrong methods & unknown routes stay unmatched; malformed paths stay rejected
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "POST", "/authentication/signInUserWithEmailAndPassword"),
+    { status: "matched", procedure: "auth.signInUserWithEmailAndPassword" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "POST", "/authentication/signinuserwithemailandpassword"),
+    { status: "matched", procedure: "auth.signInUserWithEmailAndPassword" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "POST", "/AUTHENTICATION/SignInUserWithEMAILAndPassword/"),
+    { status: "matched", procedure: "auth.signInUserWithEmailAndPassword" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "POST", "/form/submitform"),
+    { status: "matched", procedure: "form.submitForm" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "POST", "/form/createform"),
+    { status: "matched", procedure: "form.createForm" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "GET", "/form/getForm"),
+    { status: "matched", procedure: "form.getForm" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "GET", "/FORM/getform"),
+    { status: "matched", procedure: "form.getForm" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "GET", "/authentication/signinuserwithemailandpassword"),
+    { status: "unmatched" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "POST", "/form/unknownProcedure"),
+    { status: "unmatched" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "GET", "/form%2fgetForm"),
+    { status: "malformed" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "GET", "/form//getForm"),
+    { status: "malformed" },
+  );
+  assert.deepEqual(
+    inspectCanonicalProcedurePath("api", "POST", "/form/submitform%2564"),
+    { status: "malformed" },
+  );
+});
+
+test("23. Percent-encoded tRPC procedures share specialized buckets with canonical paths, malformed paths return 400 after apiGeneral, and unknown procedures return 404", async () => {
+  const origSignIn = userService.signInUserWithEmailAndPassword;
+  const origCreateUser = userService.createUserWithEmailAndPassword;
+  const origSubmit = formSubmissionService.submitForm;
+  const origGetForm = formService.getFormById;
+  const origVerifyOwner = formService.verifyFormOwnership;
+  const origDuplicate = formService.duplicateForm;
+
+  const validFormId = "11111111-1111-4111-a111-111111111111";
+  const upperFormId = "11111111-1111-4111-A111-111111111111";
+  const otherFormId = "22222222-2222-4222-a222-222222222222";
+  const userId = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+  const userCookie = makeSignedAuthCookie(userId);
+
+  userService.signInUserWithEmailAndPassword = async () => {
+    throw new Error("Invalid email address or password");
+  };
+  userService.createUserWithEmailAndPassword = async ({ email }) => {
+    throw new Error(`user with email ${email} already exists`);
+  };
+  formSubmissionService.submitForm = async () => {
+    throw new TRPCError({ code: "NOT_FOUND", message: "Form not found" });
+  };
+  formService.getFormById = async () => null;
+  formService.verifyFormOwnership = async () => true;
+  formService.duplicateForm = async () => {
+    throw new TRPCError({ code: "NOT_FOUND", message: "Form not found" });
+  };
+
+  try {
+    // 23a. auth.signInUserWithEmailAndPassword & %64 share authLogin limit (limit=2)
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "50",
+          RATE_LIMIT_AUTH_LOGIN_MAX: "2",
+          RATE_LIMIT_AUTH_LOGIN_PAIR_ENABLED: "false",
+        },
+      },
+      async (baseUrl) => {
+        const body = JSON.stringify({ email: "victim@example.com", password: "wrong" });
+        const canonical = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPassword`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(canonical.status, 401);
+
+        const encoded = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPasswor%64?batch=0`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(encoded.status, 401);
+
+        const blocked = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPasswor%64`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(blocked.status, 429);
+        assert.ok(blocked.headers.get("retry-after"));
+      },
+    );
+
+    // 23b. form.submitForm & form.sub%6ditForm share publicSubmitGlobal (limit=2)
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "50",
+          RATE_LIMIT_PUBLIC_SUBMIT_GLOBAL_MAX: "2",
+          RATE_LIMIT_PUBLIC_SUBMIT_PER_FORM_MAX: "10",
+        },
+      },
+      async (baseUrl) => {
+        const fieldId = "44444444-4444-4444-a444-444444444444";
+        const body = JSON.stringify({
+          formId: validFormId,
+          values: [{ formFieldId: fieldId, value: "answer" }],
+        });
+        const canonical = await fetch(`${baseUrl}/trpc/form.submitForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(canonical.status, 404);
+
+        const encoded = await fetch(`${baseUrl}/trpc/form.sub%6ditForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(encoded.status, 404);
+
+        const blocked = await fetch(`${baseUrl}/trpc/form.sub%6ditForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(blocked.status, 429);
+      },
+    );
+
+    // 23c. form.getForm & form.%67etForm share publicRead (limit=2)
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "50",
+          RATE_LIMIT_PUBLIC_READ_ANON_MAX: "2",
+        },
+      },
+      async (baseUrl) => {
+        const input = encodeURIComponent(JSON.stringify({ formId: validFormId }));
+        const canonical = await fetch(`${baseUrl}/trpc/form.getForm?input=${input}`);
+        assert.equal(canonical.status, 200);
+
+        const encoded = await fetch(`${baseUrl}/trpc/form.%67etForm?input=${input}`);
+        assert.equal(encoded.status, 200);
+
+        const blocked = await fetch(`${baseUrl}/trpc/form.%67etForm?input=${input}`);
+        assert.equal(blocked.status, 429);
+      },
+    );
+
+    // 23d. form.duplicateForm & form.dupl%69cateForm share expensiveOps (limit=2)
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_AUTH_MAX: "50",
+          RATE_LIMIT_EXPENSIVE_OPS_MAX: "2",
+        },
+      },
+      async (baseUrl) => {
+        const body = JSON.stringify({ formId: validFormId });
+        const canonical = await fetch(`${baseUrl}/trpc/form.duplicateForm`, {
+          method: "POST",
+          headers: { Cookie: userCookie, "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(canonical.status, 404);
+
+        const encoded = await fetch(`${baseUrl}/trpc/form.dupl%69cateForm`, {
+          method: "POST",
+          headers: { Cookie: userCookie, "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(encoded.status, 404);
+
+        const blocked = await fetch(`${baseUrl}/trpc/form.dupl%69cateForm`, {
+          method: "POST",
+          headers: { Cookie: userCookie, "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(blocked.status, 429);
+      },
+    );
+
+    // 23e. Malformed / nested / double-encoded paths return 400 (counting apiGeneral) & unknown procedure returns 404 (counting apiGeneral)
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "3",
+        },
+      },
+      async (baseUrl) => {
+        const r1 = await fetch(`${baseUrl}/trpc/prefix/auth.signInUserWithEmailAndPassword`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "a@b.com", password: "pw" }),
+        });
+        assert.equal(r1.status, 400);
+        assert.equal(r1.headers.get("ratelimit-remaining"), "2");
+        const j1 = (await r1.json()) as { error?: { message?: string } };
+        assert.equal(j1.error?.message, "Invalid request path");
+
+        const r2 = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPasswor%2564`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "a@b.com", password: "pw" }),
+        });
+        assert.equal(r2.status, 400);
+        assert.equal(r2.headers.get("ratelimit-remaining"), "1");
+
+        const r3 = await fetch(`${baseUrl}/trpc/unknown.proc`);
+        assert.equal(r3.status, 404);
+        assert.equal(r3.headers.get("ratelimit-remaining"), "0");
+
+        const r4 = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPassword%ZZ`);
+        assert.equal(r4.status, 429);
+      },
+    );
+
+    // 23f. Direct HTTP test for authWriteStrict across canonical & percent-encoded tRPC paths (limit=2)
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "50",
+          RATE_LIMIT_AUTH_WRITE_STRICT_MAX: "2",
+        },
+      },
+      async (baseUrl) => {
+        const body = JSON.stringify({ email: "strict@example.com", password: "ValidPassword123!", fullName: "Strict User" });
+        const r1 = await fetch(`${baseUrl}/trpc/auth.createUserWithEmailAndPassword`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(r1.status, 409);
+
+        const r2 = await fetch(`${baseUrl}/trpc/auth.createUserWithEmailAndPasswor%64`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(r2.status, 409);
+
+        const r3 = await fetch(`${baseUrl}/trpc/auth.createUserWithEmailAndPasswor%64`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+        assert.equal(r3.status, 429);
+        assert.ok(r3.headers.get("retry-after"));
+      },
+    );
+
+    // 23g. Direct HTTP test for authLoginPair across canonical & percent-encoded login with email isolation
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "50",
+          RATE_LIMIT_AUTH_LOGIN_MAX: "10",
+          RATE_LIMIT_AUTH_LOGIN_PAIR_ENABLED: "true",
+          RATE_LIMIT_AUTH_LOGIN_PAIR_MAX: "2",
+        },
+      },
+      async (baseUrl) => {
+        const r1 = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPassword`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "Victim@Example.com", password: "wrong" }),
+        });
+        assert.equal(r1.status, 401);
+
+        const r2 = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPasswor%64`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "victim@example.com", password: "wrong" }),
+        });
+        assert.equal(r2.status, 401);
+
+        const r3 = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPasswor%64`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "victim@example.com", password: "wrong" }),
+        });
+        assert.equal(r3.status, 429);
+
+        const differentEmail = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPasswor%64`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "other@example.com", password: "wrong" }),
+        });
+        assert.equal(differentEmail.status, 401);
+      },
+    );
+
+    // 23h. Direct HTTP test for publicSubmitPerForm across canonical & percent-encoded paths with UUID isolation
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "50",
+          RATE_LIMIT_PUBLIC_SUBMIT_PER_FORM_MAX: "2",
+          RATE_LIMIT_PUBLIC_SUBMIT_GLOBAL_MAX: "10",
+        },
+      },
+      async (baseUrl) => {
+        const fieldId = "44444444-4444-4444-a444-444444444444";
+        const r1 = await fetch(`${baseUrl}/trpc/form.submitForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormId, values: [{ formFieldId: fieldId, value: "a" }] }),
+        });
+        assert.equal(r1.status, 404);
+
+        const r2 = await fetch(`${baseUrl}/trpc/form.sub%6ditForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: upperFormId, values: [{ formFieldId: fieldId, value: "b" }] }),
+        });
+        assert.equal(r2.status, 404);
+
+        const r3 = await fetch(`${baseUrl}/trpc/form.sub%6ditForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormId, values: [{ formFieldId: fieldId, value: "c" }] }),
+        });
+        assert.equal(r3.status, 429);
+
+        const otherForm = await fetch(`${baseUrl}/trpc/form.sub%6ditForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: otherFormId, values: [{ formFieldId: fieldId, value: "d" }] }),
+        });
+        assert.equal(otherForm.status, 404);
+      },
+    );
+  } finally {
+    userService.signInUserWithEmailAndPassword = origSignIn;
+    userService.createUserWithEmailAndPassword = origCreateUser;
+    formSubmissionService.submitForm = origSubmit;
+    formService.getFormById = origGetForm;
+    formService.verifyFormOwnership = origVerifyOwner;
+    formService.duplicateForm = origDuplicate;
+  }
+});
+
+test("24. Production & prod sanitize INTERNAL_SERVER_ERROR and log only safe structured metadata without raw messages, stacks, secrets, or query strings", async () => {
+  const origGetForm = formService.getFormById;
+  const origVerifyOwner = formService.verifyFormOwnership;
+  const origDeleteForm = formService.deleteForm;
+  const origDuplicateForm = formService.duplicateForm;
+  const origSignIn = userService.signInUserWithEmailAndPassword;
+  const origCreateUser = userService.createUserWithEmailAndPassword;
+  const origLoggerError = logger.error;
+
+  class DatabaseConnectionError extends Error {
+    code = "ECONNREFUSED";
+    constructor(message: string) {
+      super(message);
+      this.name = "DatabaseConnectionError";
+    }
+  }
+
+  class PoolDriverError extends Error {
+    code = "57P01";
+    constructor(message: string) {
+      super(message);
+      this.name = "PoolDriverError";
+    }
+  }
+
+  const loggedRecords: Array<{ message: unknown; meta: Record<string, unknown> | undefined }> = [];
+  logger.error = ((message: unknown, meta?: unknown) => {
+    loggedRecords.push({
+      message,
+      meta: typeof meta === "object" && meta !== null ? (meta as Record<string, unknown>) : undefined,
+    });
+    return logger;
+  }) as typeof logger.error;
+
+  const validFormId = "11111111-1111-4111-a111-111111111111";
+  const userId = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+  const userCookie = makeSignedAuthCookie(userId);
+  const spacedSecret = "secret with spaces";
+  const accessTokenSecret = "abc123";
+  const jsonSecretValue = "json-secret-value";
+  const jsonTokenValue = "tok_999";
+  const dbPassSecret = "SuperDbPassword987!";
+  const queryErrorToken = "secretQueryTok123";
+  const httpQueryToken = "querySecretTokenXYZ";
+  const httpQueryBearer = "bearerSecret999";
+  const leakedUserPassword = "UserSubmittedSecretPass456!";
+
+  const sensitivePayloadMessage = [
+    `Failed query: select "id", "email" from "users"`,
+    `password="${spacedSecret}"`,
+    `access_token=${accessTokenSecret}`,
+    JSON.stringify({ password: jsonSecretValue, token: jsonTokenValue }),
+    `postgres://dbadmin:${dbPassSecret}@db.internal:5432/prod_db`,
+    `at /srv/app/packages/services/form/index.ts:42`,
+    `https://internal.service/callback?reset_token=${queryErrorToken}`,
+  ].join(" ");
+
+  formService.verifyFormOwnership = async () => true;
+  formService.getFormById = async () => {
+    throw new DatabaseConnectionError(sensitivePayloadMessage);
+  };
+  formService.deleteForm = async () => {
+    throw new PoolDriverError(
+      `Unexpected pool fault password="${spacedSecret}" access_token=${accessTokenSecret} at /app/packages/database/index.ts:99`,
+    );
+  };
+  formService.duplicateForm = async () => {
+    throw new DatabaseConnectionError(
+      `ENOTFOUND postgres://writer:${dbPassSecret}@neon.tech/formbuilder {"token":"${jsonTokenValue}"}`,
+    );
+  };
+  userService.signInUserWithEmailAndPassword = async () => {
+    throw new Error("Invalid email address or password");
+  };
+  userService.createUserWithEmailAndPassword = async () => {
+    throw new Error("user with email dup@example.com already exists");
+  };
+
+  try {
+    for (const nodeEnv of ["production", "prod"]) {
+      await withRateLimitedServer({ envOverrides: { NODE_ENV: nodeEnv } }, async (baseUrl) => {
+        loggedRecords.length = 0;
+
+        // tRPC internal DB error -> 500 generic message, no stack, safe log metadata only
+        const trpcGet = await fetch(
+          `${baseUrl}/trpc/form.getForm?input=${encodeURIComponent(JSON.stringify({ formId: validFormId }))}&token=${httpQueryToken}`,
+        );
+        assert.equal(trpcGet.status, 500);
+        const trpcGetText = await trpcGet.text();
+        const trpcGetJson = JSON.parse(trpcGetText) as { error?: { message?: string; data?: Record<string, unknown> } };
+        assert.equal(trpcGetJson.error?.message, GENERIC_INTERNAL_ERROR_MESSAGE);
+        assert.equal(trpcGetJson.error?.data?.stack, undefined);
+        assert.ok(!trpcGetText.includes("Failed query"));
+        assert.ok(!trpcGetText.includes(spacedSecret));
+        assert.ok(!trpcGetText.includes(dbPassSecret));
+
+        // OpenAPI internal DB error with sensitive query params -> 500 generic message, no stack, safe log metadata only
+        const apiGet = await fetch(
+          `${baseUrl}/api/form/getForm?formId=${validFormId}&token=${httpQueryToken}&auth=${httpQueryBearer}`,
+        );
+        assert.equal(apiGet.status, 500);
+        const apiGetText = await apiGet.text();
+        const apiGetJson = JSON.parse(apiGetText) as { message?: string; stack?: unknown };
+        assert.equal(apiGetJson.message, GENERIC_INTERNAL_ERROR_MESSAGE);
+        assert.equal(apiGetJson.stack, undefined);
+
+        // deleteForm & duplicateForm map unexpected failures safely too
+        const trpcDelete = await fetch(`${baseUrl}/trpc/form.deleteForm`, {
+          method: "POST",
+          headers: { Cookie: userCookie, "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormId }),
+        });
+        assert.equal(trpcDelete.status, 500);
+        const trpcDeleteJson = (await trpcDelete.json()) as { error?: { message?: string; data?: Record<string, unknown> } };
+        assert.equal(trpcDeleteJson.error?.message, GENERIC_INTERNAL_ERROR_MESSAGE);
+        assert.equal(trpcDeleteJson.error?.data?.stack, undefined);
+
+        const apiDuplicate = await fetch(`${baseUrl}/api/form/duplicateForm?token=${httpQueryToken}`, {
+          method: "POST",
+          headers: { Cookie: userCookie, "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormId }),
+        });
+        assert.equal(apiDuplicate.status, 500);
+        const apiDuplicateJson = (await apiDuplicate.json()) as { message?: string; stack?: unknown };
+        assert.equal(apiDuplicateJson.message, GENERIC_INTERNAL_ERROR_MESSAGE);
+        assert.equal(apiDuplicateJson.stack, undefined);
+
+        // Express fallback 500 path (unsupported Content-Encoding on body parser) follows exact same safe policy
+        const expressFallbackRes = await fetch(
+          `${baseUrl}/trpc/form.deleteForm?token=${httpQueryToken}&auth=${httpQueryBearer}`,
+          {
+            method: "POST",
+            headers: {
+              Cookie: userCookie,
+              "Content-Type": "application/json",
+              "Content-Encoding": "unsupported-enc",
+            },
+            body: JSON.stringify({ formId: validFormId }),
+          },
+        );
+        assert.equal(expressFallbackRes.status, 500);
+        const expressFallbackJson = (await expressFallbackRes.json()) as { error?: { message?: string } };
+        assert.equal(expressFallbackJson.error?.message, GENERIC_INTERNAL_ERROR_MESSAGE);
+
+        // Assert zero raw secrets, query strings, paths, error messages, or stacks in production logs
+        assert.equal(loggedRecords.length, 5);
+        const internalLogJson = JSON.stringify(loggedRecords);
+        for (const forbidden of [
+          spacedSecret,
+          accessTokenSecret,
+          jsonSecretValue,
+          jsonTokenValue,
+          dbPassSecret,
+          "postgres://",
+          "/srv/app",
+          "/app/packages",
+          queryErrorToken,
+          httpQueryToken,
+          httpQueryBearer,
+          "reset_token",
+          "Failed query",
+          "unsupported-enc",
+          userCookie,
+        ]) {
+          assert.ok(
+            !internalLogJson.includes(forbidden),
+            `Production log leaked forbidden substring "${forbidden}" in ${nodeEnv}`,
+          );
+        }
+
+        // Assert every production log record omits raw message/stack and preserves safe structured metadata
+        for (const record of loggedRecords) {
+          assert.ok(record.meta, "Expected structured log metadata");
+          assert.equal("message" in record.meta, false, "Production logs must not include meta.message");
+          assert.equal("stack" in record.meta, false, "Production logs must not include meta.stack");
+          assert.match(String(record.meta.requestId ?? ""), /^[0-9a-f-]{36}$/i);
+          assert.equal(record.meta.errorCategory, "INTERNAL_SERVER_ERROR");
+          assert.equal(typeof record.meta.method, "string");
+          assert.equal(typeof record.meta.mount, "string");
+        }
+
+        const trpcGetLog = loggedRecords[0]?.meta;
+        assert.equal(trpcGetLog?.mount, "trpc");
+        assert.equal(trpcGetLog?.procedure, "form.getForm");
+        assert.equal(trpcGetLog?.method, "GET");
+        assert.equal(trpcGetLog?.errorName, "DatabaseConnectionError");
+        assert.equal(trpcGetLog?.errorCode, "ECONNREFUSED");
+
+        const apiGetLog = loggedRecords[1]?.meta;
+        assert.equal(apiGetLog?.mount, "api");
+        assert.equal(apiGetLog?.procedure, "form.getForm");
+        assert.equal(apiGetLog?.method, "GET");
+
+        const trpcDeleteLog = loggedRecords[2]?.meta;
+        assert.equal(trpcDeleteLog?.mount, "trpc");
+        assert.equal(trpcDeleteLog?.procedure, "form.deleteForm");
+        assert.equal(trpcDeleteLog?.errorName, "TRPCError");
+        assert.equal(trpcDeleteLog?.errorCode, "INTERNAL_SERVER_ERROR");
+
+        const apiDuplicateLog = loggedRecords[3]?.meta;
+        assert.equal(apiDuplicateLog?.mount, "api");
+        assert.equal(apiDuplicateLog?.procedure, "form.duplicateForm");
+        assert.equal(apiDuplicateLog?.method, "POST");
+
+        const expressLog = loggedRecords[4]?.meta;
+        assert.equal(expressLog?.mount, "express");
+        assert.equal(expressLog?.procedure, "form.deleteForm");
+        assert.equal(expressLog?.method, "POST");
+        assert.equal(expressLog?.errorName, "UnsupportedMediaTypeError");
+
+        // Intentional client/application errors MUST keep their status & helpful message and NOT log as 500
+        const beforeIntentionalLogs = loggedRecords.length;
+        const badLogin = await fetch(`${baseUrl}/trpc/auth.signInUserWithEmailAndPassword`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "user@example.com", password: leakedUserPassword }),
+        });
+        assert.equal(badLogin.status, 401);
+        const badLoginJson = (await badLogin.json()) as { error?: { message?: string; data?: { code?: string; stack?: unknown } } };
+        assert.equal(badLoginJson.error?.data?.code, "UNAUTHORIZED");
+        assert.equal(badLoginJson.error?.message, "Invalid email address or password");
+        assert.equal(badLoginJson.error?.data?.stack, undefined);
+
+        const unauthRes = await fetch(`${baseUrl}/trpc/form.deleteForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormId }),
+        });
+        assert.equal(unauthRes.status, 401);
+
+        const validationRes = await fetch(`${baseUrl}/trpc/form.getForm?input=${encodeURIComponent(JSON.stringify({ formId: "not-a-uuid" }))}`);
+        assert.equal(validationRes.status, 400);
+
+        const conflictRes = await fetch(`${baseUrl}/trpc/auth.createUserWithEmailAndPassword`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "dup@example.com", password: "ValidPassword123!", fullName: "Dup User" }),
+        });
+        assert.equal(conflictRes.status, 409);
+        const conflictJson = (await conflictRes.json()) as { error?: { message?: string } };
+        assert.equal(conflictJson.error?.message, "An account with this email already exists.");
+
+        formService.verifyFormOwnership = async () => false;
+        const forbiddenRes = await fetch(`${baseUrl}/api/form/deleteForm`, {
+          method: "POST",
+          headers: { Cookie: userCookie, "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormId }),
+        });
+        assert.equal(forbiddenRes.status, 403);
+        formService.verifyFormOwnership = async () => true;
+
+        assert.equal(loggedRecords.length, beforeIntentionalLogs);
+        assert.ok(!JSON.stringify(loggedRecords).includes(leakedUserPassword));
+      });
+    }
+
+    // Development mode preserves detailed diagnostics in both HTTP responses and server logs
+    const prevDevBlockNodeEnv = process.env.NODE_ENV;
+    const prevDevBlockVercelEnv = process.env.VERCEL_ENV;
+    (process.env as Record<string, string | undefined>).NODE_ENV = "development";
+    delete (process.env as Record<string, string | undefined>).VERCEL_ENV;
+    try {
+      await withRateLimitedServer({ envOverrides: { NODE_ENV: "development" } }, async (baseUrl) => {
+        loggedRecords.length = 0;
+        const trpcDev = await fetch(
+          `${baseUrl}/trpc/form.getForm?input=${encodeURIComponent(JSON.stringify({ formId: validFormId }))}&token=${httpQueryToken}`,
+        );
+        assert.equal(trpcDev.status, 500);
+        const trpcDevJson = (await trpcDev.json()) as { error?: { message?: string; data?: { stack?: string } } };
+        assert.ok(trpcDevJson.error?.message?.includes("Failed query"));
+        assert.equal(typeof trpcDevJson.error?.data?.stack, "string");
+        assert.equal(loggedRecords.length, 1);
+        assert.equal(typeof loggedRecords[0]?.meta?.message, "string");
+        assert.equal(typeof loggedRecords[0]?.meta?.stack, "string");
+        assert.ok(String(loggedRecords[0]?.meta?.message).includes("Failed query"));
+        assert.equal(loggedRecords[0]?.meta?.procedure, "form.getForm");
+        assert.ok(!JSON.stringify(loggedRecords).includes(httpQueryToken));
+      });
+    } finally {
+      if (prevDevBlockNodeEnv === undefined) {
+        delete (process.env as Record<string, string | undefined>).NODE_ENV;
+      } else {
+        (process.env as Record<string, string | undefined>).NODE_ENV = prevDevBlockNodeEnv;
+      }
+      if (prevDevBlockVercelEnv === undefined) {
+        delete (process.env as Record<string, string | undefined>).VERCEL_ENV;
+      } else {
+        (process.env as Record<string, string | undefined>).VERCEL_ENV = prevDevBlockVercelEnv;
+      }
+    }
+
+    // Store failure -> 503 SERVICE_UNAVAILABLE keeps Retry/unavailable message in production
+    const failingStore: RateLimitStore = {
+      kind: "custom",
+      consume: async () => {
+        throw new Error("DB down");
+      },
+      cleanupExpired: async () => 0,
+    };
+    await withRateLimitedServer({ envOverrides: { NODE_ENV: "production" }, store: failingStore }, async (baseUrl) => {
+      const res503 = await fetch(`${baseUrl}/trpc/auth.signOut`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(res503.status, 503);
+      const body503 = (await res503.json()) as { error?: { message?: string } };
+      assert.equal(body503.error?.message, "Service temporarily unavailable. Please try again shortly.");
+    });
+  } finally {
+    formService.getFormById = origGetForm;
+    formService.verifyFormOwnership = origVerifyOwner;
+    formService.deleteForm = origDeleteForm;
+    formService.duplicateForm = origDuplicateForm;
+    userService.signInUserWithEmailAndPassword = origSignIn;
+    userService.createUserWithEmailAndPassword = origCreateUser;
+    logger.error = origLoggerError;
+  }
+});
+
+test("25. Pre-context error formatting honors runtimeEnv.NODE_ENV (including HTTP pre-context INTERNAL_SERVER_ERROR) without mutating process.env.NODE_ENV", async () => {
+  const prevProcessNodeEnv = process.env.NODE_ENV;
+  const origLoggerError = logger.error;
+  process.env.NODE_ENV = "development";
+
+  const loggedRecords: Array<{ message: unknown; meta: Record<string, unknown> | undefined }> = [];
+  logger.error = ((message: unknown, meta?: unknown) => {
+    loggedRecords.push({
+      message,
+      meta: typeof meta === "object" && meta !== null ? (meta as Record<string, unknown>) : undefined,
+    });
+    return logger;
+  }) as typeof logger.error;
+
+  const validFormId = "11111111-1111-4111-a111-111111111111";
+
+  try {
+    await withRateLimitedServer({ envOverrides: { NODE_ENV: "production" } }, async (baseUrl) => {
+      assert.equal(process.env.NODE_ENV, "development");
+
+      // OpenAPI unknown route triggers pre-context NOT_FOUND (ctx: undefined)
+      const notFoundApi = await fetch(`${baseUrl}/api/nonexistent/route`);
+      assert.equal(notFoundApi.status, 404);
+      const notFoundJson = (await notFoundApi.json()) as Record<string, unknown>;
+      assert.equal(notFoundJson.stack, undefined);
+
+      // Direct pre-context INTERNAL_SERVER_ERROR formatter verification inside runWithRuntimeNodeEnv("production", ...)
+      const shape = runWithRuntimeNodeEnv("production", () =>
+        getErrorShape({
+          config: serverRouter._def._config,
+          error: new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "SELECT * FROM sensitive_table -- pre-context failure",
+          }),
+          type: "unknown",
+          path: "auth.signInUserWithEmailAndPassword",
+          input: undefined,
+          ctx: undefined,
+        }),
+      );
+      assert.equal(shape.message, GENERIC_INTERNAL_ERROR_MESSAGE);
+      assert.equal((shape.data as Record<string, unknown>).stack, undefined);
+    });
+
+    // HTTP-level pre-context INTERNAL_SERVER_ERROR on both /trpc and /api while process.env.NODE_ENV is development
+    await withRateLimitedServer(
+      {
+        envOverrides: { NODE_ENV: "production" },
+        createContext: async () => {
+          throw new Error(
+            'Pre-context context bootstrap fault postgres://admin:preCtxSecret!@db/app password="secret with spaces" access_token=preCtxTok',
+          );
+        },
+      },
+      async (baseUrl) => {
+        loggedRecords.length = 0;
+        assert.equal(process.env.NODE_ENV, "development");
+
+        const trpcRes = await fetch(`${baseUrl}/trpc/auth.signOut`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        assert.equal(trpcRes.status, 500);
+        const trpcBody = await trpcRes.text();
+        const trpcJson = JSON.parse(trpcBody) as { error?: { message?: string; data?: Record<string, unknown> } };
+        assert.equal(trpcJson.error?.message, GENERIC_INTERNAL_ERROR_MESSAGE);
+        assert.equal(trpcJson.error?.data?.stack, undefined);
+        assert.ok(!trpcBody.includes("preCtxSecret!"));
+        assert.ok(!trpcBody.includes("secret with spaces"));
+        assert.ok(!trpcBody.includes("preCtxTok"));
+
+        const apiRes = await fetch(`${baseUrl}/api/form/getForm?formId=${validFormId}&token=preCtxQueryTok`);
+        assert.equal(apiRes.status, 500);
+        const apiBody = await apiRes.text();
+        const apiJson = JSON.parse(apiBody) as { message?: string; stack?: unknown; data?: Record<string, unknown> };
+        assert.equal(apiJson.message, GENERIC_INTERNAL_ERROR_MESSAGE);
+        assert.equal(apiJson.stack, undefined);
+        assert.equal(apiJson.data?.stack, undefined);
+        assert.ok(!apiBody.includes("preCtxSecret!"));
+        assert.ok(!apiBody.includes("secret with spaces"));
+
+        assert.equal(loggedRecords.length, 2);
+        const logsText = JSON.stringify(loggedRecords);
+        for (const forbidden of ["preCtxSecret!", "secret with spaces", "preCtxTok", "preCtxQueryTok", "postgres://"]) {
+          assert.ok(!logsText.includes(forbidden));
+        }
+        for (const record of loggedRecords) {
+          assert.equal("message" in (record.meta ?? {}), false);
+          assert.equal("stack" in (record.meta ?? {}), false);
+        }
+      },
+    );
+
+    assert.equal(process.env.NODE_ENV, "development");
+  } finally {
+    logger.error = origLoggerError;
+    process.env.NODE_ENV = prevProcessNodeEnv;
+  }
+});
+
+test("26. OpenAPI case variants execute real procedures and share specialized buckets (authLogin, authWriteStrict, publicSubmit, expensiveOps, unknown/malformed)", async () => {
+  const origSignIn = userService.signInUserWithEmailAndPassword;
+  const origCreateUser = userService.createUserWithEmailAndPassword;
+  const origSubmit = formSubmissionService.submitForm;
+  const origCreateForm = formService.createForm;
+
+  const validFormA = "11111111-1111-4111-a111-111111111111";
+  const upperFormA = "11111111-1111-4111-A111-111111111111";
+  const validFormB = "22222222-2222-4222-a222-222222222222";
+  const validFormC = "33333333-3333-4333-a333-333333333333";
+  const fieldId = "44444444-4444-4444-a444-444444444444";
+  const userId = "cccccccc-cccc-4ccc-accc-cccccccccccc";
+  const userCookie = makeSignedAuthCookie(userId);
+
+  let submitCalls = 0;
+  let createFormCalls = 0;
+
+  userService.signInUserWithEmailAndPassword = async () => {
+    throw new Error("Invalid email address or password");
+  };
+  userService.createUserWithEmailAndPassword = async ({ email }) => {
+    throw new Error(`user with email ${email} already exists`);
+  };
+  formSubmissionService.submitForm = async () => {
+    submitCalls += 1;
+    return { id: `55555555-5555-4555-a555-55555555550${submitCalls}` };
+  };
+  formService.createForm = async () => {
+    createFormCalls += 1;
+    return { id: `66666666-6666-4666-a666-66666666660${createFormCalls}` };
+  };
+
+  try {
+    // 26a. Authentication login: canonical, lowercase, and mixed-case share authLogin bucket
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "50",
+          RATE_LIMIT_AUTH_LOGIN_MAX: "3",
+          RATE_LIMIT_AUTH_LOGIN_PAIR_ENABLED: "false",
+        },
+      },
+      async (baseUrl) => {
+        const loginVariants = [
+          { path: "/api/authentication/signInUserWithEmailAndPassword", email: "user1@example.com", expectedRemaining: "2" },
+          { path: "/api/authentication/signinuserwithemailandpassword", email: "user2@example.com", expectedRemaining: "1" },
+          { path: "/api/Authentication/SignInUserWithEMAILAndPassword", email: "user3@example.com", expectedRemaining: "0" },
+        ];
+
+        for (const variant of loginVariants) {
+          const res = await fetch(`${baseUrl}${variant.path}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: variant.email, password: "wrong-password" }),
+          });
+          assert.equal(res.status, 401, `Expected real auth procedure 401 on ${variant.path}`);
+          assert.equal(res.headers.get("ratelimit-limit"), "3");
+          assert.equal(res.headers.get("ratelimit-remaining"), variant.expectedRemaining);
+        }
+
+        // Wrong HTTP method on same lowercase path remains unmatched by specialized authLogin and hits 404
+        const wrongMethod = await fetch(`${baseUrl}/api/authentication/signinuserwithemailandpassword`, {
+          method: "GET",
+        });
+        assert.equal(wrongMethod.status, 404);
+
+        // 4th login attempt (lowercase) exceeds shared authLogin limit -> 429
+        const blocked = await fetch(`${baseUrl}/api/authentication/signinuserwithemailandpassword`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "user4@example.com", password: "wrong-password" }),
+        });
+        assert.equal(blocked.status, 429);
+        assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+        const blockedJson = (await blocked.json()) as { code?: string };
+        assert.equal(blockedJson.code, "TOO_MANY_REQUESTS");
+      },
+    );
+
+    // 26b. Registration: canonical, lowercase, and mixed-case share authWriteStrict bucket
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "50",
+          RATE_LIMIT_AUTH_WRITE_STRICT_MAX: "3",
+        },
+      },
+      async (baseUrl) => {
+        const regVariants = [
+          { path: "/api/authentication/createUserWithEmailAndPassword", expectedRemaining: "2" },
+          { path: "/api/authentication/createuserwithemailandpassword", expectedRemaining: "1" },
+          { path: "/api/AUTHENTICATION/CreateUserWithEmailAndPassword", expectedRemaining: "0" },
+        ];
+
+        for (const variant of regVariants) {
+          const res = await fetch(`${baseUrl}${variant.path}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              email: "dup@example.com",
+              password: "ValidPassword123!",
+              fullName: "Test User",
+            }),
+          });
+          assert.equal(res.status, 409, `Expected real registration 409 on ${variant.path}`);
+          assert.equal(res.headers.get("ratelimit-limit"), "3");
+          assert.equal(res.headers.get("ratelimit-remaining"), variant.expectedRemaining);
+        }
+
+        const blocked = await fetch(`${baseUrl}/api/authentication/createuserwithemailandpassword`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: "dup@example.com",
+            password: "ValidPassword123!",
+            fullName: "Test User",
+          }),
+        });
+        assert.equal(blocked.status, 429);
+        assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+      },
+    );
+
+    // 26c. Public submission: canonical, lowercase, and mixed-case share publicSubmitGlobal & per-form isolation
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "50",
+          RATE_LIMIT_PUBLIC_SUBMIT_PER_FORM_MAX: "2",
+          RATE_LIMIT_PUBLIC_SUBMIT_GLOBAL_MAX: "4",
+        },
+      },
+      async (baseUrl) => {
+        submitCalls = 0;
+
+        const r1 = await fetch(`${baseUrl}/api/form/submitForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormA, values: [{ formFieldId: fieldId, value: "one" }] }),
+        });
+        assert.equal(r1.status, 200);
+        assert.equal(r1.headers.get("ratelimit-limit"), "2");
+        assert.equal(r1.headers.get("ratelimit-remaining"), "1");
+
+        const r2 = await fetch(`${baseUrl}/api/form/submitform`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: upperFormA, values: [{ formFieldId: fieldId, value: "two" }] }),
+        });
+        assert.equal(r2.status, 200);
+        assert.equal(r2.headers.get("ratelimit-limit"), "2");
+        assert.equal(r2.headers.get("ratelimit-remaining"), "0");
+
+        // 3rd submission to Form A on mixed-case path blocked by per-form limit (consumes global=3 before perForm blocks)
+        const r3BlockedPerForm = await fetch(`${baseUrl}/api/Form/SubmitForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormA, values: [{ formFieldId: fieldId, value: "three" }] }),
+        });
+        assert.equal(r3BlockedPerForm.status, 429);
+
+        // Form B remains isolated on its per-form bucket and succeeds on lowercase path (global=4)
+        const r4FormB = await fetch(`${baseUrl}/api/form/submitform`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormB, values: [{ formFieldId: fieldId, value: "four" }] }),
+        });
+        assert.equal(r4FormB.status, 200);
+
+        // Form C hits global publicSubmitGlobal limit (4) on mixed-case path
+        const r5GlobalBlocked = await fetch(`${baseUrl}/api/FORM/submitForm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormC, values: [{ formFieldId: fieldId, value: "five" }] }),
+        });
+        assert.equal(r5GlobalBlocked.status, 429);
+        assert.equal(submitCalls, 3);
+      },
+    );
+
+    // 26d. Expensive operations: canonical, lowercase, and mixed-case share expensiveOps bucket
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_AUTH_MAX: "50",
+          RATE_LIMIT_EXPENSIVE_OPS_MAX: "3",
+        },
+      },
+      async (baseUrl) => {
+        createFormCalls = 0;
+        const expensiveVariants = [
+          { path: "/api/form/createForm", expectedRemaining: "2" },
+          { path: "/api/form/createform", expectedRemaining: "1" },
+          { path: "/api/Form/CreateForm", expectedRemaining: "0" },
+        ];
+
+        for (const variant of expensiveVariants) {
+          const res = await fetch(`${baseUrl}${variant.path}`, {
+            method: "POST",
+            headers: { Cookie: userCookie, "Content-Type": "application/json" },
+            body: JSON.stringify({ title: "Test Form" }),
+          });
+          assert.equal(res.status, 200, `Expected real createForm 200 on ${variant.path}`);
+          assert.equal(res.headers.get("ratelimit-limit"), "3");
+          assert.equal(res.headers.get("ratelimit-remaining"), variant.expectedRemaining);
+        }
+
+        const blocked = await fetch(`${baseUrl}/api/form/createform`, {
+          method: "POST",
+          headers: { Cookie: userCookie, "Content-Type": "application/json" },
+          body: JSON.stringify({ title: "Blocked Form" }),
+        });
+        assert.equal(blocked.status, 429);
+        assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+        assert.equal(createFormCalls, 3);
+      },
+    );
+
+    // 26e. Unknown valid OpenAPI paths return 404 without matching specialized tiers, and malformed paths return 400
+    await withRateLimitedServer(
+      {
+        envOverrides: {
+          RATE_LIMIT_API_GENERAL_ANON_MAX: "10",
+          RATE_LIMIT_PUBLIC_SUBMIT_GLOBAL_MAX: "1",
+        },
+      },
+      async (baseUrl) => {
+        submitCalls = 0;
+
+        const unknownRes = await fetch(`${baseUrl}/api/form/nonExistentEndpoint`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        assert.equal(unknownRes.status, 404);
+        assert.equal(unknownRes.headers.get("ratelimit-limit"), "10");
+
+        for (const malformedPath of [
+          "/api/form//submitform",
+          "/api/form%2fsubmitform",
+          "/api/form/submitform%2564",
+          "/api/form/submitform%ZZ",
+        ]) {
+          const malformedRes = await fetch(`${baseUrl}${malformedPath}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ formId: validFormA, values: [{ formFieldId: fieldId, value: "x" }] }),
+          });
+          assert.equal(malformedRes.status, 400, `Expected 400 for malformed path ${malformedPath}`);
+          const json = (await malformedRes.json()) as { message?: string };
+          assert.equal(json.message, "Invalid request path");
+        }
+
+        // Specialized publicSubmitGlobal bucket was NOT consumed by unknown or malformed paths
+        const legitimateSubmit = await fetch(`${baseUrl}/api/form/submitform`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ formId: validFormA, values: [{ formFieldId: fieldId, value: "ok" }] }),
+        });
+        assert.equal(legitimateSubmit.status, 200);
+        assert.equal(submitCalls, 1);
+      },
+    );
+  } finally {
+    userService.signInUserWithEmailAndPassword = origSignIn;
+    userService.createUserWithEmailAndPassword = origCreateUser;
+    formSubmissionService.submitForm = origSubmit;
+    formService.createForm = origCreateForm;
+  }
+});
+
+test("27. Logging paths normalize and bound errorName/errorCode metadata across rate-limit, auth registration, and server error handlers", async () => {
+  const origCreateUser = userService.createUserWithEmailAndPassword;
+  const origGetForm = formService.getFormById;
+  const origLoggerError = logger.error;
+  const origConsoleError = console.error;
+
+  const loggerRecords: Array<{ message: unknown; meta: Record<string, unknown> | undefined }> = [];
+  const consoleRecords: Array<{ message: unknown; meta: Record<string, unknown> | undefined }> = [];
+
+  logger.error = ((message: unknown, meta?: unknown) => {
+    loggerRecords.push({
+      message,
+      meta: typeof meta === "object" && meta !== null ? (meta as Record<string, unknown>) : undefined,
+    });
+    return logger;
+  }) as typeof logger.error;
+
+  console.error = ((message?: unknown, meta?: unknown) => {
+    consoleRecords.push({
+      message,
+      meta: typeof meta === "object" && meta !== null ? (meta as Record<string, unknown>) : undefined,
+    });
+  }) as typeof console.error;
+
+  const taintedName = "Custom Error With Spaces postgres://secret@db/prod";
+  const taintedCode = "CODE_WITH_SECRET postgres://user:pass@host/db";
+  const oversizedName = "A".repeat(120);
+  const oversizedCode = "B".repeat(80);
+  const validFormId = "11111111-1111-4111-a111-111111111111";
+
+  try {
+    // 27a. Rate-limit store failure bounds tainted name & code
+    const taintedStore: RateLimitStore = {
+      kind: "custom",
+      consume: async () => {
+        const err = new Error("postgres://admin:topSecret99@db.internal:5432/prod");
+        err.name = taintedName;
+        (err as { code?: unknown }).code = taintedCode;
+        throw err;
+      },
+      cleanupExpired: async () => 0,
+    };
+
+    await withRateLimitedServer({ envOverrides: { NODE_ENV: "production" }, store: taintedStore }, async (baseUrl) => {
+      loggerRecords.length = 0;
+      const res = await fetch(`${baseUrl}/trpc/auth.signOut`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(res.status, 503);
+      assert.equal(loggerRecords.length, 1);
+      assert.equal(loggerRecords[0]?.meta?.errorName, "Error");
+      assert.equal(loggerRecords[0]?.meta?.errorCode, undefined);
+      assert.ok(!JSON.stringify(loggerRecords).includes("topSecret99"));
+      assert.ok(!JSON.stringify(loggerRecords).includes("postgres://"));
+    });
+
+    // 27b. Registration failure & server internal error bound oversized/tainted name & code while preserving safe values
+    userService.createUserWithEmailAndPassword = async () => {
+      const err = new Error("password=leak123 postgres://user:pass@host/db");
+      err.name = oversizedName;
+      (err as { code?: unknown }).code = oversizedCode;
+      throw err;
+    };
+    formService.getFormById = async () => {
+      const err = new Error("SELECT * FROM secret_table");
+      err.name = "DatabaseQueryError";
+      (err as { code?: unknown }).code = "57P01";
+      throw err;
+    };
+
+    await withRateLimitedServer({ envOverrides: { NODE_ENV: "production" } }, async (baseUrl) => {
+      loggerRecords.length = 0;
+      consoleRecords.length = 0;
+
+      const regRes = await fetch(`${baseUrl}/api/authentication/createuserwithemailandpassword`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "norm@example.com",
+          password: "ValidPassword123!",
+          fullName: "Norm User",
+        }),
+      });
+      assert.equal(regRes.status, 500);
+      assert.ok(consoleRecords.length >= 1);
+      const regMeta = consoleRecords[0]?.meta;
+      assert.equal(regMeta?.event, "registration_failure");
+      assert.equal(regMeta?.errorName, "Error");
+      assert.equal(regMeta?.errorCode, undefined);
+      assert.ok(!JSON.stringify(consoleRecords).includes("leak123"));
+      assert.ok(!JSON.stringify(consoleRecords).includes("postgres://"));
+      assert.equal(loggerRecords.length, 1);
+      assert.equal(loggerRecords[0]?.meta?.procedure, "auth.createUserWithEmailAndPassword");
+      assert.equal(loggerRecords[0]?.meta?.errorName, "TRPCError");
+      assert.equal(loggerRecords[0]?.meta?.errorCode, "INTERNAL_SERVER_ERROR");
+
+      loggerRecords.length = 0;
+      const formRes = await fetch(`${baseUrl}/api/form/getform?formId=${validFormId}`);
+      assert.equal(formRes.status, 500);
+      assert.equal(loggerRecords.length, 1);
+      assert.equal(loggerRecords[0]?.meta?.procedure, "form.getForm");
+      assert.equal(loggerRecords[0]?.meta?.errorName, "DatabaseQueryError");
+      assert.equal(loggerRecords[0]?.meta?.errorCode, "57P01");
+      assert.equal("message" in (loggerRecords[0]?.meta ?? {}), false);
+    });
+  } finally {
+    userService.createUserWithEmailAndPassword = origCreateUser;
+    formService.getFormById = origGetForm;
+    logger.error = origLoggerError;
+    console.error = origConsoleError;
+  }
+});
+
+test("28. Error metadata allowlist rejects secrets, arbitrary identifiers, caller fallbacks, oversized strings, and non-strings while preserving approved names/codes", () => {
+  const arbitrary40 = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd";
+  const oversized = "E".repeat(200);
+
+  // Rejected names & codes (including secrets, arbitrary 40-char strings, oversized, non-strings)
+  for (const unsafeValue of [
+    "Secret123",
+    "Password123",
+    "AWSAccessKey123",
+    arbitrary40,
+    oversized,
+    "Error with spaces",
+    "postgres://admin:secret@db/prod",
+    "ABCDE",
+    "ZZ999",
+  ]) {
+    const err = new Error("raw secret message that must never appear");
+    err.name = unsafeValue;
+    (err as { code?: unknown }).code = unsafeValue;
+
+    assert.equal(getSafeErrorName(err), "Error", `Unsafe error.name "${unsafeValue}" must fall back to Error`);
+    assert.equal(getSafeErrorCode(err), undefined, `Unsafe error.code "${unsafeValue}" must be rejected`);
+    assert.deepEqual(getSafeErrorMetadata(err), { errorName: "Error" });
+
+    // Caller-controlled fallbacks must also be validated against the allowlist
+    assert.equal(getSafeErrorName(err, unsafeValue), "Error");
+    assert.equal(getSafeErrorCode(err, unsafeValue), undefined);
+    assert.deepEqual(getSafeErrorMetadata(err, { fallbackName: unsafeValue, fallbackCode: unsafeValue }), {
+      errorName: "Error",
+    });
+  }
+
+  // Non-string values for error, error.name, and error.code are safely rejected
+  for (const nonString of [12345, 0, NaN, true, false, null, undefined, {}, ["57P01"], Symbol("s")]) {
+    const err = new Error("raw message");
+    (err as { name: unknown }).name = nonString;
+    (err as { code?: unknown }).code = nonString;
+
+    assert.equal(getSafeErrorName(err), "Error");
+    assert.equal(getSafeErrorCode(err), undefined);
+    assert.equal(getSafeErrorName(nonString), "Error");
+    assert.equal(getSafeErrorCode(nonString), undefined);
+  }
+
+  // Approved built-in & application error names
+  for (const safeName of [
+    "Error",
+    "TypeError",
+    "TRPCError",
+    "ZodError",
+    "UnsupportedMediaTypeError",
+    "DatabaseQueryError",
+    "DatabaseConnectionError",
+    "PoolDriverError",
+    "RateLimitStoreTimeoutError",
+  ]) {
+    const err = new Error("secret=should_never_be_returned");
+    err.name = safeName;
+    const meta = getSafeErrorMetadata(err);
+    assert.equal(meta.errorName, safeName);
+    assert.equal("message" in meta, false);
+    assert.equal("stack" in meta, false);
+    assert.ok(!JSON.stringify(meta).includes("should_never_be_returned"));
+  }
+
+  // Approved PostgreSQL SQLSTATE, Node.js, and application error codes
+  for (const safeCode of [
+    "57P01",
+    "23505",
+    "23503",
+    "42P01",
+    "42703",
+    "08006",
+    "40001",
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "ETIMEDOUT",
+    "ENOTFOUND",
+    "EPIPE",
+    "ERR_STREAM_PREMATURE_CLOSE",
+    "INTERNAL_SERVER_ERROR",
+  ]) {
+    const err = Object.assign(new Error("raw internal error"), { code: safeCode });
+    err.name = "DatabaseQueryError";
+    assert.equal(getSafeErrorCode(err), safeCode);
+    assert.deepEqual(getSafeErrorMetadata(err), {
+      errorName: "DatabaseQueryError",
+      errorCode: safeCode,
+    });
+  }
 });

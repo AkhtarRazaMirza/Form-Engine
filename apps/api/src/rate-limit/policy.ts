@@ -128,28 +128,45 @@ export const EXPENSIVE_PROCEDURES = new Set<CanonicalProcedure>([
   "auth.updateProfile",
 ]);
 
-const OPENAPI_ROUTE_MAP = new Map<string, CanonicalProcedure>([
-  ["POST /authentication/signInUserWithEmailAndPassword", "auth.signInUserWithEmailAndPassword"],
-  ["POST /authentication/createUserWithEmailAndPassword", "auth.createUserWithEmailAndPassword"],
-  ["POST /authentication/getLoggedInUserInfo", "auth.getLoggedInUserInfo"],
-  ["POST /authentication/signOut", "auth.signOut"],
-  ["POST /authentication/updateProfile", "auth.updateProfile"],
-  ["POST /form/createForm", "form.createForm"],
-  ["POST /form/listForms", "form.listForms"],
-  ["POST /form/getFields", "form.getFields"],
-  ["POST /form/createField", "form.createField"],
-  ["POST /form/updateField", "form.updateField"],
-  ["POST /form/deleteField", "form.deleteField"],
-  ["GET /form/getForm", "form.getForm"],
-  ["POST /form/submitForm", "form.submitForm"],
-  ["GET /form/getFormSubmissions", "form.getFormSubmissions"],
-  ["POST /form/updateForm", "form.updateForm"],
-  ["POST /form/deleteForm", "form.deleteForm"],
-  ["POST /form/duplicateForm", "form.duplicateForm"],
-  ["POST /form/reorderFields", "form.reorderFields"],
-  ["GET /form/getDashboardStats", "form.getDashboardStats"],
-  ["GET /form/getRecentSubmissions", "form.getRecentSubmissions"],
-]);
+function toAsciiLowerCase(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
+function buildOpenApiRouteKey(method: string, path: string): string {
+  return `${method.toUpperCase()} ${toAsciiLowerCase(normalizeSubpath(path))}`;
+}
+
+const OPENAPI_ROUTE_ENTRIES: ReadonlyArray<readonly [string, string, CanonicalProcedure]> = [
+  ["POST", "/authentication/signInUserWithEmailAndPassword", "auth.signInUserWithEmailAndPassword"],
+  ["POST", "/authentication/createUserWithEmailAndPassword", "auth.createUserWithEmailAndPassword"],
+  ["POST", "/authentication/getLoggedInUserInfo", "auth.getLoggedInUserInfo"],
+  ["POST", "/authentication/signOut", "auth.signOut"],
+  ["POST", "/authentication/updateProfile", "auth.updateProfile"],
+  ["POST", "/form/createForm", "form.createForm"],
+  ["POST", "/form/listForms", "form.listForms"],
+  ["POST", "/form/getFields", "form.getFields"],
+  ["POST", "/form/createField", "form.createField"],
+  ["POST", "/form/updateField", "form.updateField"],
+  ["POST", "/form/deleteField", "form.deleteField"],
+  ["GET", "/form/getForm", "form.getForm"],
+  ["POST", "/form/submitForm", "form.submitForm"],
+  ["GET", "/form/getFormSubmissions", "form.getFormSubmissions"],
+  ["POST", "/form/updateForm", "form.updateForm"],
+  ["POST", "/form/deleteForm", "form.deleteForm"],
+  ["POST", "/form/duplicateForm", "form.duplicateForm"],
+  ["POST", "/form/reorderFields", "form.reorderFields"],
+  ["GET", "/form/getDashboardStats", "form.getDashboardStats"],
+  ["GET", "/form/getRecentSubmissions", "form.getRecentSubmissions"],
+];
+
+// trpc-to-openapi matches OpenAPI paths with case-insensitive regexes (`new RegExp(..., "i")`).
+// Store normalized lowercase route keys so canonical, lowercase, and mixed-case paths resolve identically.
+const OPENAPI_ROUTE_MAP = new Map<string, CanonicalProcedure>(
+  OPENAPI_ROUTE_ENTRIES.map(([method, path, procedure]) => [
+    buildOpenApiRouteKey(method, path),
+    procedure,
+  ]),
+);
 
 const TRPC_PROCEDURES = new Set<CanonicalProcedure>([
   "auth.signInUserWithEmailAndPassword",
@@ -174,9 +191,92 @@ const TRPC_PROCEDURES = new Set<CanonicalProcedure>([
   "form.getRecentSubmissions",
 ]);
 
+export type PathResolutionResult =
+  | { status: "matched"; procedure: CanonicalProcedure }
+  | { status: "unmatched" }
+  | { status: "malformed" };
+
 function normalizeSubpath(rawPath: string): string {
   const withoutTrailing = rawPath.replace(/\/+$/, "");
   return withoutTrailing === "" ? "/" : withoutTrailing;
+}
+
+const ENCODED_SEPARATOR_PATTERN = /%(?:2f|5c)/i;
+const DOUBLE_ENCODED_PERCENT_PATTERN = /%25/i;
+
+function hasControlOrWhitespaceChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || /\s/.test(value[i]!)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function inspectCanonicalProcedurePath(
+  mount: "trpc" | "api",
+  method: string,
+  subPath: string,
+): PathResolutionResult {
+  if (
+    subPath.includes("\\") ||
+    subPath.includes("\0") ||
+    ENCODED_SEPARATOR_PATTERN.test(subPath)
+  ) {
+    return { status: "malformed" };
+  }
+
+  if (mount === "trpc") {
+    if (subPath === "" || subPath === "/") {
+      return { status: "unmatched" };
+    }
+
+    const withoutLeading = subPath.startsWith("/") ? subPath.slice(1) : subPath;
+    // tRPC's Express adapter slices after the last "/", so nested paths, empty
+    // segments, or trailing slashes must be rejected before routing.
+    if (withoutLeading === "" || withoutLeading.includes("/")) {
+      return { status: "malformed" };
+    }
+
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(withoutLeading);
+    } catch {
+      return { status: "malformed" };
+    }
+
+    if (
+      decoded === "" ||
+      decoded.includes("%") ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      hasControlOrWhitespaceChar(decoded)
+    ) {
+      return { status: "malformed" };
+    }
+
+    const candidate = decoded as CanonicalProcedure;
+    return TRPC_PROCEDURES.has(candidate)
+      ? { status: "matched", procedure: candidate }
+      : { status: "unmatched" };
+  }
+
+  if (subPath.includes("//") || DOUBLE_ENCODED_PERCENT_PATTERN.test(subPath)) {
+    return { status: "malformed" };
+  }
+
+  try {
+    decodeURIComponent(subPath);
+  } catch {
+    return { status: "malformed" };
+  }
+
+  const key = buildOpenApiRouteKey(method, subPath);
+  const procedure = OPENAPI_ROUTE_MAP.get(key);
+  return procedure
+    ? { status: "matched", procedure }
+    : { status: "unmatched" };
 }
 
 export function resolveCanonicalProcedure(
@@ -184,12 +284,6 @@ export function resolveCanonicalProcedure(
   method: string,
   subPath: string,
 ): CanonicalProcedure | null {
-  const cleanPath = normalizeSubpath(subPath);
-  if (mount === "trpc") {
-    const candidate = cleanPath.replace(/^\/+/, "") as CanonicalProcedure;
-    return TRPC_PROCEDURES.has(candidate) ? candidate : null;
-  }
-
-  const key = `${method.toUpperCase()} ${cleanPath}`;
-  return OPENAPI_ROUTE_MAP.get(key) ?? null;
+  const resolution = inspectCanonicalProcedurePath(mount, method, subPath);
+  return resolution.status === "matched" ? resolution.procedure : null;
 }

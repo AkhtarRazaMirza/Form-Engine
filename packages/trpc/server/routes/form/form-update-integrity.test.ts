@@ -5,9 +5,10 @@ import { generateOpenApiDocument } from "trpc-to-openapi";
 import { db } from "@repo/database";
 import { serverRouter } from "../../index";
 import { formRouter } from "./route";
-import { formService, formFieldService, userService } from "../../services";
+import { formService, formFieldService, formSubmissionService, userService } from "../../services";
 import FormService, { FormServiceError } from "@repo/services/form";
 import FormFieldService, { FormFieldServiceError } from "@repo/services/form-field";
+import { SubmissionValidationError } from "@repo/services/form-submission";
 
 const OWNER_ID = "11111111-1111-4111-a111-111111111111";
 const OTHER_USER_ID = "22222222-2222-4222-a222-222222222222";
@@ -417,5 +418,326 @@ test("Reorder Integrity E: Invalid, duplicate, or incomplete field ID permutatio
     db.transaction = originalTransaction;
     userService.verifyAndDecodeUserToken = originalVerifyToken;
     formService.verifyFormOwnership = originalVerifyFormOwner;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Typed NOT_FOUND / BAD_REQUEST vs Unexpected Database Error Sanitization
+// ---------------------------------------------------------------------------
+
+test("Error Classification: Legitimate FormService NOT_FOUND errors in deleteForm and duplicateForm map to NOT_FOUND", async () => {
+  const originalTransaction = db.transaction;
+  const originalSelect = db.select;
+  const originalVerifyToken = userService.verifyAndDecodeUserToken;
+  const originalVerifyFormOwner = formService.verifyFormOwnership;
+
+  userService.verifyAndDecodeUserToken = async () => ({ id: OWNER_ID }) as any;
+  formService.verifyFormOwnership = async () => true;
+
+  try {
+    db.transaction = (async (fn: (tx: any) => Promise<any>) => {
+      const tx = {
+        delete: () => ({
+          where: () => {
+            const chain: any = Promise.resolve([]);
+            chain.returning = async () => [];
+            return chain;
+          },
+        }),
+      };
+      return fn(tx);
+    }) as any;
+
+    db.select = (() => ({
+      from: () => ({
+        leftJoin: () => ({
+          where: () => ({
+            orderBy: async () => [],
+          }),
+        }),
+      }),
+    })) as any;
+
+    const fs = new FormService();
+    await assert.rejects(
+      () => fs.deleteForm({ formId: FORM_ID }),
+      (err: unknown) => err instanceof FormServiceError && err.code === "NOT_FOUND",
+    );
+    await assert.rejects(
+      () => fs.duplicateForm({ formId: FORM_ID, createdBy: OWNER_ID }),
+      (err: unknown) => err instanceof FormServiceError && err.code === "NOT_FOUND",
+    );
+
+    const caller = formRouter.createCaller(createContext("owner-token"));
+    await assert.rejects(
+      () => caller.deleteForm({ formId: FORM_ID }),
+      (err: unknown) => err instanceof TRPCError && err.code === "NOT_FOUND",
+    );
+    await assert.rejects(
+      () => caller.duplicateForm({ formId: FORM_ID }),
+      (err: unknown) => err instanceof TRPCError && err.code === "NOT_FOUND",
+    );
+  } finally {
+    db.transaction = originalTransaction;
+    db.select = originalSelect;
+    userService.verifyAndDecodeUserToken = originalVerifyToken;
+    formService.verifyFormOwnership = originalVerifyFormOwner;
+  }
+});
+
+test("Error Classification: Legitimate SubmissionValidationError codes preserve NOT_FOUND, FORBIDDEN, PAYLOAD_TOO_LARGE, and BAD_REQUEST", async () => {
+  const originalSubmit = formSubmissionService.submitForm;
+  const caller = formRouter.createCaller(createContext(undefined));
+
+  try {
+    const cases: Array<{ err: SubmissionValidationError; expectedCode: TRPCError["code"] }> = [
+      { err: new SubmissionValidationError("This form does not exist", "FORM_NOT_FOUND"), expectedCode: "NOT_FOUND" },
+      { err: new SubmissionValidationError("This form is not accepting responses", "FORM_NOT_PUBLISHED"), expectedCode: "FORBIDDEN" },
+      { err: new SubmissionValidationError("Submission payload exceeds size limit", "PAYLOAD_TOO_LARGE"), expectedCode: "PAYLOAD_TOO_LARGE" },
+      { err: new SubmissionValidationError("Required field cannot be empty", "EMPTY_REQUIRED_FIELD", FIELD_ID), expectedCode: "BAD_REQUEST" },
+    ];
+
+    for (const testCase of cases) {
+      formSubmissionService.submitForm = async () => {
+        throw testCase.err;
+      };
+      await assert.rejects(
+        () => caller.submitForm({ formId: FORM_ID, values: [{ formFieldId: FIELD_ID, value: "test" }] }),
+        (err: unknown) =>
+          err instanceof TRPCError &&
+          err.code === testCase.expectedCode &&
+          err.message === testCase.err.message,
+      );
+    }
+  } finally {
+    formSubmissionService.submitForm = originalSubmit;
+  }
+});
+
+test("Error Classification: Unexpected DB errors containing 'does not exist' or other phrases map to generic INTERNAL_SERVER_ERROR", async () => {
+  const originalVerifyToken = userService.verifyAndDecodeUserToken;
+  const originalVerifyFormOwner = formService.verifyFormOwnership;
+  const originalVerifyFieldOwner = formFieldService.verifyFieldOwnership;
+  const originalUpdateForm = formService.updateForm;
+  const originalDeleteForm = formService.deleteForm;
+  const originalDuplicateForm = formService.duplicateForm;
+  const originalCreateField = formFieldService.createField;
+  const originalUpdateField = formFieldService.updateField;
+  const originalDeleteField = formFieldService.deleteField;
+  const originalReorderFields = formFieldService.reorderFields;
+  const originalSubmitForm = formSubmissionService.submitForm;
+
+  userService.verifyAndDecodeUserToken = async () => ({ id: OWNER_ID }) as any;
+  formService.verifyFormOwnership = async () => true;
+  formFieldService.verifyFieldOwnership = async () => true;
+
+  const pgRelationError = Object.assign(
+    new Error('error: relation "forms_internal_audit" does not exist at character 42'),
+    { code: "42P01" },
+  );
+  const pgColumnError = Object.assign(
+    new Error('column "secret_column" does not exist; not accepting responses from pg_pool'),
+    { code: "42703" },
+  );
+  const pgPhraseError = new Error('No fields provided in internal SQL CTE; Duplicate field ids in pg_temp');
+
+  formService.updateForm = async () => {
+    throw pgRelationError;
+  };
+  formService.deleteForm = async () => {
+    throw pgRelationError;
+  };
+  formService.duplicateForm = async () => {
+    throw pgColumnError;
+  };
+  formFieldService.createField = async () => {
+    throw pgRelationError;
+  };
+  formFieldService.updateField = async () => {
+    throw pgPhraseError;
+  };
+  formFieldService.deleteField = async () => {
+    throw pgRelationError;
+  };
+  formFieldService.reorderFields = async () => {
+    throw pgPhraseError;
+  };
+  formSubmissionService.submitForm = async () => {
+    throw pgColumnError;
+  };
+
+  try {
+    const caller = formRouter.createCaller(createContext("owner-token"));
+    const operations: Array<{ name: string; run: () => Promise<unknown> }> = [
+      { name: "updateForm", run: () => caller.updateForm({ formId: FORM_ID, title: "X" }) },
+      { name: "deleteForm", run: () => caller.deleteForm({ formId: FORM_ID }) },
+      { name: "duplicateForm", run: () => caller.duplicateForm({ formId: FORM_ID }) },
+      { name: "createField", run: () => caller.createField({ formId: FORM_ID, label: "Name", type: "TEXT", isRequired: false }) },
+      { name: "updateField", run: () => caller.updateField({ fieldId: FIELD_ID, label: "Name" }) },
+      { name: "deleteField", run: () => caller.deleteField({ fieldId: FIELD_ID }) },
+      { name: "reorderFields", run: () => caller.reorderFields({ formId: FORM_ID, orderedFieldIds: [FIELD_ID] }) },
+      { name: "submitForm", run: () => caller.submitForm({ formId: FORM_ID, values: [{ formFieldId: FIELD_ID, value: "ok" }] }) },
+    ];
+
+    for (const op of operations) {
+      await assert.rejects(
+        op.run,
+        (err: unknown) => {
+          assert.ok(err instanceof TRPCError, `${op.name} must throw TRPCError`);
+          assert.strictEqual(
+            err.code,
+            "INTERNAL_SERVER_ERROR",
+            `${op.name} must map untyped DB error containing 'does not exist' to INTERNAL_SERVER_ERROR`,
+          );
+          assert.strictEqual(err.message.includes("does not exist"), false, `${op.name} leaked raw DB text`);
+          assert.strictEqual(err.message.includes("forms_internal_audit"), false, `${op.name} leaked table name`);
+          assert.strictEqual(err.message.includes("secret_column"), false, `${op.name} leaked column name`);
+          assert.strictEqual(err.message.includes("pg_temp"), false, `${op.name} leaked SQL phrase`);
+          return true;
+        },
+      );
+    }
+  } finally {
+    userService.verifyAndDecodeUserToken = originalVerifyToken;
+    formService.verifyFormOwnership = originalVerifyFormOwner;
+    formFieldService.verifyFieldOwnership = originalVerifyFieldOwner;
+    formService.updateForm = originalUpdateForm;
+    formService.deleteForm = originalDeleteForm;
+    formService.duplicateForm = originalDuplicateForm;
+    formFieldService.createField = originalCreateField;
+    formFieldService.updateField = originalUpdateField;
+    formFieldService.deleteField = originalDeleteField;
+    formFieldService.reorderFields = originalReorderFields;
+    formSubmissionService.submitForm = originalSubmitForm;
+  }
+});
+
+test("Validation Compatibility: Typed service validation conditions map to BAD_REQUEST while DB errors with matching phrases map to INTERNAL_SERVER_ERROR", async () => {
+  const originalSelect = db.select;
+  const originalTransaction = db.transaction;
+  const originalVerifyToken = userService.verifyAndDecodeUserToken;
+  const originalVerifyFormOwner = formService.verifyFormOwnership;
+  const originalVerifyFieldOwner = formFieldService.verifyFieldOwnership;
+  const originalUpdateForm = formService.updateForm;
+  const originalUpdateField = formFieldService.updateField;
+  const originalReorderFields = formFieldService.reorderFields;
+
+  userService.verifyAndDecodeUserToken = async () => ({ id: OWNER_ID }) as any;
+  formService.verifyFormOwnership = async () => true;
+  formFieldService.verifyFieldOwnership = async () => true;
+
+  try {
+    const caller = formRouter.createCaller(createContext("owner-token"));
+
+    // 1. "No fields provided" (FormService.updateForm & FormFieldService.updateField)
+    await assert.rejects(
+      () => caller.updateForm({ formId: FORM_ID }),
+      (err: unknown) =>
+        err instanceof TRPCError &&
+        err.code === "BAD_REQUEST" &&
+        err.message === "No fields provided to update",
+    );
+    await assert.rejects(
+      () => caller.updateField({ fieldId: FIELD_ID }),
+      (err: unknown) =>
+        err instanceof TRPCError &&
+        err.code === "BAD_REQUEST" &&
+        err.message === "No fields provided to update",
+    );
+
+    // 2. "Cannot change field type from PASSWORD" (FormFieldService.updateField)
+    let selectPhase = 0;
+    db.select = (() => ({
+      from: () => ({
+        where: (() => {
+          selectPhase++;
+          if (selectPhase === 1) {
+            return Promise.resolve([{ type: "PASSWORD", formId: FORM_ID }]);
+          }
+          return {
+            limit: async () => [{ id: "sub-1" }],
+          };
+        }) as any,
+      }),
+    })) as any;
+
+    await assert.rejects(
+      () => caller.updateField({ fieldId: FIELD_ID, type: "TEXT" }),
+      (err: unknown) =>
+        err instanceof TRPCError &&
+        err.code === "BAD_REQUEST" &&
+        err.message === "Cannot change field type from PASSWORD to another type when submissions exist",
+    );
+
+    // 3. "Duplicate field ids" & "Reorder request" (FormFieldService.reorderFields)
+    db.transaction = (async (fn: (tx: any) => Promise<any>) => {
+      const tx = {
+        update: () => ({
+          set: () => ({
+            where: () => ({
+              returning: async () => [{ id: FORM_ID, updatedAt: new Date("2026-11-25T10:01:00.000Z") }],
+            }),
+          }),
+        }),
+        select: () => ({
+          from: () => ({
+            where: async () => [{ id: FIELD_ID }, { id: FIELD_2_ID }],
+          }),
+        }),
+      };
+      return fn(tx);
+    }) as any;
+
+    await assert.rejects(
+      () => caller.reorderFields({ formId: FORM_ID, orderedFieldIds: [FIELD_ID, FIELD_ID] }),
+      (err: unknown) =>
+        err instanceof TRPCError &&
+        err.code === "BAD_REQUEST" &&
+        err.message === "Duplicate field ids in reorder request",
+    );
+    await assert.rejects(
+      () => caller.reorderFields({ formId: FORM_ID, orderedFieldIds: [FIELD_ID] }),
+      (err: unknown) =>
+        err instanceof TRPCError &&
+        err.code === "BAD_REQUEST" &&
+        err.message === "Reorder request must list every field of the form exactly once",
+    );
+
+    // 4. Unexpected DB errors containing those exact phrases must become generic INTERNAL_SERVER_ERROR
+    formService.updateForm = async () => {
+      throw new Error('DB error: No fields provided in trigger "forms_audit"');
+    };
+    formFieldService.updateField = async () => {
+      throw new Error("DB error: Cannot change field type from PASSWORD in pg_catalog");
+    };
+    formFieldService.reorderFields = async () => {
+      throw new Error("DB error: Reorder request failed; Duplicate field ids index fault");
+    };
+
+    for (const op of [
+      () => caller.updateForm({ formId: FORM_ID, title: "Safe" }),
+      () => caller.updateField({ fieldId: FIELD_ID, label: "Safe" }),
+      () => caller.reorderFields({ formId: FORM_ID, orderedFieldIds: [FIELD_ID] }),
+    ]) {
+      await assert.rejects(op, (err: unknown) => {
+        assert.ok(err instanceof TRPCError);
+        assert.strictEqual(err.code, "INTERNAL_SERVER_ERROR");
+        assert.strictEqual(err.message.includes("DB error:"), false);
+        assert.strictEqual(err.message.includes("No fields provided"), false);
+        assert.strictEqual(err.message.includes("Cannot change field type from PASSWORD"), false);
+        assert.strictEqual(err.message.includes("Reorder request"), false);
+        assert.strictEqual(err.message.includes("Duplicate field ids"), false);
+        return true;
+      });
+    }
+  } finally {
+    db.select = originalSelect;
+    db.transaction = originalTransaction;
+    userService.verifyAndDecodeUserToken = originalVerifyToken;
+    formService.verifyFormOwnership = originalVerifyFormOwner;
+    formFieldService.verifyFieldOwnership = originalVerifyFieldOwner;
+    formService.updateForm = originalUpdateForm;
+    formFieldService.updateField = originalUpdateField;
+    formFieldService.reorderFields = originalReorderFields;
   }
 });

@@ -1,7 +1,7 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { TRPCError, getErrorShape } from "@trpc/server";
 import { getHTTPStatusCodeFromError } from "@trpc/server/http";
-import { logger } from "@repo/logger";
+import { getSafeErrorMetadata, logger } from "@repo/logger";
 import {
   AUTHENTICATION_COOKIE_NAME,
   serverRouter,
@@ -19,6 +19,7 @@ import {
 import {
   EXPENSIVE_PROCEDURES,
   buildPolicyConfig,
+  inspectCanonicalProcedurePath,
   resolveCanonicalProcedure,
   type RateLimitPolicyConfig,
   type TierLimitPolicy,
@@ -32,11 +33,17 @@ import {
 
 export { MemoryRateLimitStore, PostgresRateLimitStore, type RateLimitStore };
 export { RateLimitKeyBuilder } from "./keys";
-export { buildPolicyConfig, resolveCanonicalProcedure } from "./policy";
+export {
+  buildPolicyConfig,
+  inspectCanonicalProcedurePath,
+  resolveCanonicalProcedure,
+  type PathResolutionResult,
+} from "./policy";
 
 export const RATE_LIMIT_EXCEEDED_MESSAGE = "Too many requests. Please try again later.";
 export const RATE_LIMIT_UNAVAILABLE_MESSAGE =
   "Service temporarily unavailable. Please try again shortly.";
+export const INVALID_REQUEST_PATH_MESSAGE = "Invalid request path";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -95,13 +102,17 @@ function sendRateLimitErrorResponse(opts: {
   req: Request;
   res: Response;
   nodeEnv: string;
-  code: "TOO_MANY_REQUESTS" | "SERVICE_UNAVAILABLE";
+  code: "TOO_MANY_REQUESTS" | "SERVICE_UNAVAILABLE" | "BAD_REQUEST";
   procedurePath?: string;
   result?: RateLimitCheckResult;
 }): void {
   const { mount, res, nodeEnv, code, procedurePath, result } = opts;
   const message =
-    code === "TOO_MANY_REQUESTS" ? RATE_LIMIT_EXCEEDED_MESSAGE : RATE_LIMIT_UNAVAILABLE_MESSAGE;
+    code === "TOO_MANY_REQUESTS"
+      ? RATE_LIMIT_EXCEEDED_MESSAGE
+      : code === "SERVICE_UNAVAILABLE"
+        ? RATE_LIMIT_UNAVAILABLE_MESSAGE
+        : INVALID_REQUEST_PATH_MESSAGE;
 
   const trpcError = new TRPCError({
     code,
@@ -284,11 +295,7 @@ export function createRateLimitMiddlewares(
         windowMs: policy.windowMs,
       });
     } catch (err: unknown) {
-      const errorName = err instanceof Error ? err.name : typeof err;
-      const errorCode =
-        typeof err === "object" && err !== null && "code" in err
-          ? String((err as { code: unknown }).code)
-          : undefined;
+      const { errorName, errorCode } = getSafeErrorMetadata(err);
 
       if (!enforce) {
         logger.error("Rate-limit shadow store failure (non-blocking in shadow mode)", {
@@ -403,11 +410,24 @@ export function createRateLimitMiddlewares(
         return;
       }
 
-      const procedure = resolveCanonicalProcedure(mount, req.method, req.path);
-      if (!procedure) {
+      const pathResolution = inspectCanonicalProcedurePath(mount, req.method, req.path);
+      if (pathResolution.status === "malformed") {
+        sendRateLimitErrorResponse({
+          mount,
+          req,
+          res,
+          nodeEnv: env.NODE_ENV,
+          code: "BAD_REQUEST",
+        });
+        return;
+      }
+
+      if (pathResolution.status !== "matched") {
         next();
         return;
       }
+
+      const procedure = pathResolution.procedure;
 
       const state = getOrInitState(res);
       const clientIp = canonicalizeIp(req.ip);

@@ -1,9 +1,18 @@
 import { initTRPC, TRPCError } from "@trpc/server";
 import { OpenApiMeta } from "trpc-to-openapi";
+import {
+  getRuntimeNodeEnv,
+  isDevelopmentRuntime,
+  runWithRuntimeNodeEnv,
+} from "@repo/logger";
 
 import { createContext } from "./context";
 import { getAuthenticationCookie } from "./utils/cookie";
 import { userService } from "./services";
+
+export const GENERIC_INTERNAL_ERROR_MESSAGE = "Internal server error";
+
+export { getRuntimeNodeEnv, runWithRuntimeNodeEnv };
 
 function extractRetryAfterSeconds(error: TRPCError): number | undefined {
   if (error.code !== "TOO_MANY_REQUESTS") return undefined;
@@ -22,14 +31,19 @@ export const tRPCContext = initTRPC
   .context<typeof createContext>()
   .create({
     errorFormatter({ shape, error, ctx }) {
-      const effectiveNodeEnv = ctx?.nodeEnv ?? process.env.NODE_ENV;
-      const isDevelopment = effectiveNodeEnv === "development";
+      const isDevelopment = isDevelopmentRuntime(
+        ctx?.nodeEnv !== undefined ? { runtimeNodeEnv: ctx.nodeEnv } : undefined,
+      );
       const data: typeof shape.data & { retryAfter?: number; stack?: string } = {
         ...shape.data,
       };
 
+      let message = shape.message;
       if (!isDevelopment) {
         delete data.stack;
+        if (error.code === "INTERNAL_SERVER_ERROR") {
+          message = GENERIC_INTERNAL_ERROR_MESSAGE;
+        }
       }
 
       const retryAfter = extractRetryAfterSeconds(error);
@@ -39,6 +53,7 @@ export const tRPCContext = initTRPC
 
       return {
         ...shape,
+        message,
         data,
       };
     },

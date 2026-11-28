@@ -50,18 +50,6 @@ function mapMutationError(err: unknown, fallbackMessage: string): never {
     if (err instanceof FormServiceError || err instanceof FormFieldServiceError) {
         throw new TRPCError({ code: err.code, message: err.message })
     }
-    const msg = err instanceof Error ? err.message : fallbackMessage
-    if (msg.includes('does not exist')) {
-        throw new TRPCError({ code: 'NOT_FOUND', message: msg })
-    }
-    if (
-        msg.includes('No fields provided') ||
-        msg.includes('Duplicate field ids') ||
-        msg.includes('Reorder request') ||
-        msg.includes('Cannot change field type from PASSWORD')
-    ) {
-        throw new TRPCError({ code: 'BAD_REQUEST', message: msg })
-    }
     throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR', message: fallbackMessage })
 }
 
@@ -230,13 +218,6 @@ export const formRouter = router({
                     }
                     throw new TRPCError({ code: "BAD_REQUEST", message: err.message });
                 }
-                const msg = err instanceof Error ? err.message : "Submission failed";
-                if (msg.includes("does not exist")) {
-                    throw new TRPCError({ code: "NOT_FOUND", message: msg });
-                }
-                if (msg.includes("not accepting responses")) {
-                    throw new TRPCError({ code: "FORBIDDEN", message: msg });
-                }
                 throw new TRPCError({
                     code: "INTERNAL_SERVER_ERROR",
                     message: "Something went wrong while saving your submission",
@@ -291,9 +272,13 @@ export const formRouter = router({
         .input(deleteFormInputModel)
         .output(deleteFormOutputModel)
         .mutation(async ({ input, ctx }) => {
-            const isOwner = await formService.verifyFormOwnership(input.formId, ctx.user.id)
-            if (!isOwner) throw new TRPCError({ code: "FORBIDDEN", message: "You do not have permission to delete this form" })
-            return formService.deleteForm(input)
+            try {
+                const isOwner = await formService.verifyFormOwnership(input.formId, ctx.user.id)
+                if (!isOwner) throw new TRPCError({ code: "FORBIDDEN", message: "You do not have permission to delete this form" })
+                return await formService.deleteForm(input)
+            } catch (err) {
+                mapMutationError(err, 'Failed to delete form')
+            }
         }),
 
     duplicateForm: authenticatedProcedure.meta({
@@ -307,9 +292,13 @@ export const formRouter = router({
         .input(duplicateFormInputModel)
         .output(duplicateFormOutputModel)
         .mutation(async ({ input, ctx }) => {
-            const isOwner = await formService.verifyFormOwnership(input.formId, ctx.user.id)
-            if (!isOwner) throw new TRPCError({ code: "FORBIDDEN", message: "You do not have permission to duplicate this form" })
-            return formService.duplicateForm({ formId: input.formId, createdBy: ctx.user.id })
+            try {
+                const isOwner = await formService.verifyFormOwnership(input.formId, ctx.user.id)
+                if (!isOwner) throw new TRPCError({ code: "FORBIDDEN", message: "You do not have permission to duplicate this form" })
+                return await formService.duplicateForm({ formId: input.formId, createdBy: ctx.user.id })
+            } catch (err) {
+                mapMutationError(err, 'Failed to duplicate form')
+            }
         }),
 
     reorderFields: authenticatedProcedure.meta({

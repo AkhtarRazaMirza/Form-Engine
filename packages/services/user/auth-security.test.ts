@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert";
 import * as JWT from "jsonwebtoken";
 import { db } from "@repo/database";
+import { logger, runWithRuntimeNodeEnv } from "@repo/logger";
 import UserService, {
   hashPassword,
   verifyPassword,
@@ -1271,4 +1272,406 @@ test("Environment Validation: JWT_SECRET in production accepts non-placeholder s
     JWT_SECRET: validSecret,
   });
   assert.strictEqual(prodValidResult.success, true, "Production must accept valid non-placeholder secret >= 32 chars");
+});
+
+// ---------------------------------------------------------------------------
+// 6. Production Error Logging Secret-Leak Prevention
+// ---------------------------------------------------------------------------
+
+test("Logging Security: Database error secrets in password upgrade & credential confirmation cannot reach production logs", async () => {
+  const originalSelect = db.select;
+  const originalUpdate = db.update;
+  const originalLoggerError = logger.error;
+  const prevNodeEnv = process.env.NODE_ENV;
+
+  const loggedRecords: Array<{ message: unknown; meta: Record<string, unknown> | undefined }> = [];
+  logger.error = ((message: unknown, meta?: unknown) => {
+    loggedRecords.push({
+      message,
+      meta: typeof meta === "object" && meta !== null ? (meta as Record<string, unknown>) : undefined,
+    });
+    return logger;
+  }) as typeof logger.error;
+
+  const plainPassword = "UserSubmittedSecretPass!987";
+  const legacySalt = "1234567890abcdef1234567890abcdef";
+  const legacyHash = computeLegacyHash(legacySalt, plainPassword);
+  const { hash: scryptHash, salt: scryptSalt } = await hashPassword(plainPassword);
+
+  const dbSecret = "SuperSecretNeonPassword!2026";
+  const connectionString = `postgres://dbadmin:${dbSecret}@ep-secret.neon.tech:5432/prod_db`;
+  const sqlDetail = `Failed query: update "users" set "password" = $1, "salt" = $2 password="${plainPassword}"`;
+  const taintedName = `PgError ${connectionString}`;
+  const taintedCode = `ECONNREFUSED ${dbSecret}`;
+
+  try {
+    // Test across production, prod, unset NODE_ENV, and ALS production override while process.env is development
+    const mutableEnv = process.env as Record<string, string | undefined>;
+    const nonDevScenarios: Array<{ label: string; run: <T>(fn: () => Promise<T>) => Promise<T> }> = [
+      {
+        label: "NODE_ENV=production",
+        run: async (fn) => {
+          mutableEnv.NODE_ENV = "production";
+          return fn();
+        },
+      },
+      {
+        label: "NODE_ENV=prod",
+        run: async (fn) => {
+          mutableEnv.NODE_ENV = "prod";
+          return fn();
+        },
+      },
+      {
+        label: "NODE_ENV=undefined",
+        run: async (fn) => {
+          delete mutableEnv.NODE_ENV;
+          return fn();
+        },
+      },
+      {
+        label: "ALS production override while process.env=development",
+        run: async (fn) => {
+          mutableEnv.NODE_ENV = "development";
+          return runWithRuntimeNodeEnv("production", fn);
+        },
+      },
+    ];
+
+    const userService = new UserService();
+
+    for (const scenario of nonDevScenarios) {
+      loggedRecords.length = 0;
+
+      // Case A: Legacy upgrade failure with tainted name/code and secret in message
+      db.select = (() => ({
+        from: () => ({
+          where: async () => [
+            {
+              id: "11111111-1111-4111-a111-111111111111",
+              email: "upgrade-secret@example.com",
+              fullName: "Secret Test",
+              password: legacyHash,
+              salt: legacySalt,
+            },
+          ],
+        }),
+      })) as any;
+      db.update = (() => ({
+        set: () => ({
+          where: () => ({
+            returning: async () => {
+              const err = new Error(`${sqlDetail} ${connectionString}`);
+              err.name = taintedName;
+              (err as { code?: unknown }).code = taintedCode;
+              throw err;
+            },
+          }),
+        }),
+      })) as any;
+
+      await scenario.run(async () => {
+        await assert.rejects(
+          () =>
+            userService.signInUserWithEmailAndPassword({
+              email: "upgrade-secret@example.com",
+              password: plainPassword,
+            }),
+          (err: Error) => err.message === "Authentication failed due to database error. Please try again.",
+        );
+      });
+
+      // Case B: Scrypt credential confirmation failure with valid bounded errorName/errorCode and secret in message
+      let selectCount = 0;
+      db.select = (() => ({
+        from: () => ({
+          where: async () => {
+            selectCount++;
+            if (selectCount === 1) {
+              return [
+                {
+                  id: "22222222-2222-4222-a222-222222222222",
+                  email: "scrypt-secret@example.com",
+                  fullName: "Scrypt Secret Test",
+                  password: scryptHash,
+                  salt: scryptSalt,
+                },
+              ];
+            }
+            const err = new Error(`${sqlDetail} ${connectionString}`);
+            err.name = "DatabaseConnectionError";
+            (err as { code?: unknown }).code = "57P01";
+            throw err;
+          },
+        }),
+      })) as any;
+
+      await scenario.run(async () => {
+        await assert.rejects(
+          () =>
+            userService.signInUserWithEmailAndPassword({
+              email: "scrypt-secret@example.com",
+              password: plainPassword,
+            }),
+          (err: Error) => err.message === "Authentication failed due to database error. Please try again.",
+        );
+      });
+
+      assert.strictEqual(loggedRecords.length, 2, `Expected 2 error logs for ${scenario.label}`);
+      const serializedLogs = JSON.stringify(loggedRecords);
+      for (const forbidden of [
+        dbSecret,
+        "postgres://",
+        "neon.tech",
+        "Failed query",
+        plainPassword,
+        legacyHash,
+        legacySalt,
+        scryptHash,
+        scryptSalt,
+      ]) {
+        assert.strictEqual(
+          serializedLogs.includes(forbidden),
+          false,
+          `Production log leaked "${forbidden}" under ${scenario.label}`,
+        );
+      }
+
+      // Assert safe structured metadata & bounded error classification
+      assert.strictEqual(loggedRecords[0]?.meta?.event, "password_upgrade_db_error");
+      assert.strictEqual(loggedRecords[0]?.meta?.errorName, "Error");
+      assert.strictEqual(loggedRecords[0]?.meta?.errorCode, undefined);
+      assert.strictEqual("error" in (loggedRecords[0]?.meta ?? {}), false);
+      assert.strictEqual("errorMessage" in (loggedRecords[0]?.meta ?? {}), false);
+
+      assert.strictEqual(loggedRecords[1]?.meta?.event, "credential_confirmation_db_error");
+      assert.strictEqual(loggedRecords[1]?.meta?.errorName, "DatabaseConnectionError");
+      assert.strictEqual(loggedRecords[1]?.meta?.errorCode, "57P01");
+      assert.strictEqual("error" in (loggedRecords[1]?.meta ?? {}), false);
+      assert.strictEqual("errorMessage" in (loggedRecords[1]?.meta ?? {}), false);
+    }
+
+    // In explicitly known development runtime, diagnostic errorMessage is included
+    loggedRecords.length = 0;
+    let devSelectCount = 0;
+    db.select = (() => ({
+      from: () => ({
+        where: async () => {
+          devSelectCount++;
+          if (devSelectCount === 1) {
+            return [
+              {
+                id: "33333333-3333-4333-a333-333333333333",
+                email: "dev-diag@example.com",
+                fullName: "Dev Diag",
+                password: scryptHash,
+                salt: scryptSalt,
+              },
+            ];
+          }
+          const err = new Error("Connection refused at localhost:5432");
+          err.name = "DatabaseConnectionError";
+          (err as { code?: unknown }).code = "ECONNREFUSED";
+          throw err;
+        },
+      }),
+    })) as any;
+
+    await runWithRuntimeNodeEnv("development", async () => {
+      await assert.rejects(
+        () =>
+          userService.signInUserWithEmailAndPassword({
+            email: "dev-diag@example.com",
+            password: plainPassword,
+          }),
+        (err: Error) => err.message === "Authentication failed due to database error. Please try again.",
+      );
+    });
+
+    assert.strictEqual(loggedRecords.length, 1);
+    assert.strictEqual(loggedRecords[0]?.meta?.errorName, "DatabaseConnectionError");
+    assert.strictEqual(loggedRecords[0]?.meta?.errorCode, "ECONNREFUSED");
+    assert.strictEqual(loggedRecords[0]?.meta?.errorMessage, "Connection refused at localhost:5432");
+  } finally {
+    db.select = originalSelect;
+    db.update = originalUpdate;
+    logger.error = originalLoggerError;
+    if (prevNodeEnv === undefined) {
+      delete (process.env as Record<string, string | undefined>).NODE_ENV;
+    } else {
+      (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+    }
+  }
+});
+
+test("Logging Security: Environment precedence always fails closed on production/preview/unset/conflicting indicators", async () => {
+  const originalSelect = db.select;
+  const originalLoggerError = logger.error;
+  const mutableEnv = process.env as Record<string, string | undefined>;
+  const prevNodeEnv = mutableEnv.NODE_ENV;
+  const prevVercelEnv = mutableEnv.VERCEL_ENV;
+
+  const loggedRecords: Array<{ message: unknown; meta: Record<string, unknown> | undefined }> = [];
+  logger.error = ((message: unknown, meta?: unknown) => {
+    loggedRecords.push({
+      message,
+      meta: typeof meta === "object" && meta !== null ? (meta as Record<string, unknown>) : undefined,
+    });
+    return logger;
+  }) as typeof logger.error;
+
+  const plainPassword = "PrecedenceSecretPass!123";
+  const { hash: scryptHash, salt: scryptSalt } = await hashPassword(plainPassword);
+  const secretMsg = "postgres://admin:TopSecretPrecedence!@db.internal:5432/prod";
+  const userService = new UserService();
+
+  function installConfirmationDbError() {
+    let selectCount = 0;
+    db.select = (() => ({
+      from: () => ({
+        where: async () => {
+          selectCount++;
+          if (selectCount === 1) {
+            return [
+              {
+                id: "44444444-4444-4444-a444-444444444444",
+                email: "precedence@example.com",
+                fullName: "Precedence Test",
+                password: scryptHash,
+                salt: scryptSalt,
+              },
+            ];
+          }
+          const err = new Error(secretMsg);
+          err.name = "DatabaseConnectionError";
+          (err as { code?: unknown }).code = "ECONNREFUSED";
+          throw err;
+        },
+      }),
+    })) as any;
+  }
+
+  try {
+    const failClosedCases: Array<{ label: string; run: () => Promise<void> }> = [
+      {
+        label: "VERCEL_ENV=production with ALS development",
+        run: async () => {
+          mutableEnv.VERCEL_ENV = "production";
+          mutableEnv.NODE_ENV = "development";
+          await runWithRuntimeNodeEnv("development", () =>
+            userService.signInUserWithEmailAndPassword({ email: "precedence@example.com", password: plainPassword }),
+          );
+        },
+      },
+      {
+        label: "NODE_ENV=production with ALS development",
+        run: async () => {
+          delete mutableEnv.VERCEL_ENV;
+          mutableEnv.NODE_ENV = "production";
+          await runWithRuntimeNodeEnv("development", () =>
+            userService.signInUserWithEmailAndPassword({ email: "precedence@example.com", password: plainPassword }),
+          );
+        },
+      },
+      {
+        label: "VERCEL_ENV=preview with explicit NODE_ENV=development",
+        run: async () => {
+          mutableEnv.VERCEL_ENV = "preview";
+          mutableEnv.NODE_ENV = "development";
+          await userService.signInUserWithEmailAndPassword({ email: "precedence@example.com", password: plainPassword });
+        },
+      },
+      {
+        label: "unset NODE_ENV and unset VERCEL_ENV",
+        run: async () => {
+          delete mutableEnv.VERCEL_ENV;
+          delete mutableEnv.NODE_ENV;
+          await userService.signInUserWithEmailAndPassword({ email: "precedence@example.com", password: plainPassword });
+        },
+      },
+      {
+        label: "conflicting process.env.NODE_ENV=test and ALS development",
+        run: async () => {
+          delete mutableEnv.VERCEL_ENV;
+          mutableEnv.NODE_ENV = "test";
+          await runWithRuntimeNodeEnv("development", () =>
+            userService.signInUserWithEmailAndPassword({ email: "precedence@example.com", password: plainPassword }),
+          );
+        },
+      },
+      {
+        label: "conflicting process.env.NODE_ENV=development and ALS test",
+        run: async () => {
+          delete mutableEnv.VERCEL_ENV;
+          mutableEnv.NODE_ENV = "development";
+          await runWithRuntimeNodeEnv("test", () =>
+            userService.signInUserWithEmailAndPassword({ email: "precedence@example.com", password: plainPassword }),
+          );
+        },
+      },
+      {
+        label: "conflicting process.env.NODE_ENV=development and ALS production",
+        run: async () => {
+          delete mutableEnv.VERCEL_ENV;
+          mutableEnv.NODE_ENV = "development";
+          await runWithRuntimeNodeEnv("production", () =>
+            userService.signInUserWithEmailAndPassword({ email: "precedence@example.com", password: plainPassword }),
+          );
+        },
+      },
+    ];
+
+    for (const c of failClosedCases) {
+      loggedRecords.length = 0;
+      installConfirmationDbError();
+      await assert.rejects(
+        c.run,
+        (err: Error) => err.message === "Authentication failed due to database error. Please try again.",
+      );
+      assert.strictEqual(loggedRecords.length, 1, `Expected 1 error log for ${c.label}`);
+      assert.strictEqual(
+        "errorMessage" in (loggedRecords[0]?.meta ?? {}),
+        false,
+        `errorMessage must be omitted for ${c.label}`,
+      );
+      assert.strictEqual(
+        JSON.stringify(loggedRecords).includes("TopSecretPrecedence!"),
+        false,
+        `Secret leaked in logs for ${c.label}`,
+      );
+      assert.strictEqual(loggedRecords[0]?.meta?.errorName, "DatabaseConnectionError");
+      assert.strictEqual(loggedRecords[0]?.meta?.errorCode, "ECONNREFUSED");
+    }
+
+    // Normal explicit development environment enables diagnostic errorMessage
+    loggedRecords.length = 0;
+    delete mutableEnv.VERCEL_ENV;
+    mutableEnv.NODE_ENV = "development";
+    installConfirmationDbError();
+    await assert.rejects(
+      () =>
+        userService.signInUserWithEmailAndPassword({
+          email: "precedence@example.com",
+          password: plainPassword,
+        }),
+      (err: Error) => err.message === "Authentication failed due to database error. Please try again.",
+    );
+    assert.strictEqual(loggedRecords.length, 1);
+    assert.strictEqual(loggedRecords[0]?.meta?.errorName, "DatabaseConnectionError");
+    assert.strictEqual(loggedRecords[0]?.meta?.errorCode, "ECONNREFUSED");
+    assert.strictEqual(loggedRecords[0]?.meta?.errorMessage, secretMsg);
+  } finally {
+    db.select = originalSelect;
+    logger.error = originalLoggerError;
+    if (prevNodeEnv === undefined) {
+      delete mutableEnv.NODE_ENV;
+    } else {
+      mutableEnv.NODE_ENV = prevNodeEnv;
+    }
+    if (prevVercelEnv === undefined) {
+      delete mutableEnv.VERCEL_ENV;
+    } else {
+      mutableEnv.VERCEL_ENV = prevVercelEnv;
+    }
+  }
 });
