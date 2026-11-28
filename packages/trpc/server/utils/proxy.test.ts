@@ -6,6 +6,8 @@ import { createEnv } from "../../../../apps/api/src/env";
 import { MAX_TRUST_PROXY_HOPS, parseTrustProxy } from "../../../../apps/api/src/proxy";
 import { createApp } from "../../../../apps/api/src/server";
 
+const TEST_RATE_LIMIT_SECRET = "proxy-test-rate-limit-hmac-secret-key-4e8d1a9c2b";
+
 async function withProxyProbeServer<T>(
   envOverrides: Partial<NodeJS.ProcessEnv>,
   fn: (baseUrl: string, app: ReturnType<typeof createApp>) => Promise<T>,
@@ -14,6 +16,7 @@ async function withProxyProbeServer<T>(
     NODE_ENV: "production",
     BASE_URL: "https://api.example.com",
     WEB_ORIGIN: "https://app.example.com",
+    RATE_LIMIT_KEY_SECRET: TEST_RATE_LIMIT_SECRET,
     ...envOverrides,
   });
 
@@ -164,6 +167,7 @@ test("4. invalid TRUST_PROXY values are rejected at startup without leaking raw 
         createEnv({
           NODE_ENV: "production",
           BASE_URL: "https://api.example.com",
+          RATE_LIMIT_KEY_SECRET: TEST_RATE_LIMIT_SECRET,
           TRUST_PROXY: invalid,
         }),
       (err: unknown) => {

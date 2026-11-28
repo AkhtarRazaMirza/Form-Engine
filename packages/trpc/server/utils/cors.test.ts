@@ -12,6 +12,8 @@ import {
 } from "../../../../apps/api/src/cors";
 import { createApp } from "../../../../apps/api/src/server";
 
+const TEST_RATE_LIMIT_SECRET = "cors-test-rate-limit-hmac-secret-key-9f3a7b2c1d";
+
 async function withServer<T>(
   envOverrides: Partial<NodeJS.ProcessEnv>,
   fn: (baseUrl: string) => Promise<T>,
@@ -20,6 +22,7 @@ async function withServer<T>(
     NODE_ENV: "production",
     BASE_URL: "https://api.example.com",
     WEB_ORIGIN: "https://app.example.com",
+    RATE_LIMIT_KEY_SECRET: TEST_RATE_LIMIT_SECRET,
     ...envOverrides,
   });
 
@@ -146,6 +149,7 @@ test("5. malformed origin configs are rejected by env validation without leaking
         createEnv({
           NODE_ENV: "production",
           BASE_URL: "https://api.example.com",
+          RATE_LIMIT_KEY_SECRET: TEST_RATE_LIMIT_SECRET,
           WEB_ORIGIN: invalid,
         }),
       (err: unknown) => {
@@ -160,6 +164,7 @@ test("5. malformed origin configs are rejected by env validation without leaking
         createEnv({
           NODE_ENV: "production",
           BASE_URL: "https://api.example.com",
+          RATE_LIMIT_KEY_SECRET: TEST_RATE_LIMIT_SECRET,
           ALLOWED_ORIGINS: `https://good.example.com,${invalid}`,
         }),
       (err: unknown) => {
@@ -174,6 +179,7 @@ test("5. malformed origin configs are rejected by env validation without leaking
     createEnv({
       NODE_ENV: "production",
       BASE_URL: "https://api.example.com",
+      RATE_LIMIT_KEY_SECRET: TEST_RATE_LIMIT_SECRET,
       ALLOWED_ORIGINS: "https://good.example.com, ",
     }),
   );
@@ -185,6 +191,7 @@ test("6. wildcard origins are rejected by env validation", () => {
       createEnv({
         NODE_ENV: "production",
         BASE_URL: "https://api.example.com",
+        RATE_LIMIT_KEY_SECRET: TEST_RATE_LIMIT_SECRET,
         WEB_ORIGIN: wildcard,
       }),
     );
@@ -193,6 +200,7 @@ test("6. wildcard origins are rejected by env validation", () => {
       createEnv({
         NODE_ENV: "production",
         BASE_URL: "https://api.example.com",
+        RATE_LIMIT_KEY_SECRET: TEST_RATE_LIMIT_SECRET,
         ALLOWED_ORIGINS: wildcard,
       }),
     );

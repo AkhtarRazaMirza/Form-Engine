@@ -1383,3 +1383,304 @@ test("runExclusive E: Concurrent callers while save is in flight do not deadlock
 
   controller.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// Rate-Limit (429) & Storage Failure (503) Compatibility Regression Tests
+// ---------------------------------------------------------------------------
+
+test("Autosave 429: respects data.retryAfter and HTTP Retry-After with bounded delay <= 60s and never resets retryCount", async () => {
+  const { MAX_RETRY_DELAY_MS, extractRetryAfterMs } = await import("../../../apps/web/lib/builder-autosave");
+  const { shouldRetryQuery, mapActionError } = await import("../../../apps/web/lib/errors");
+
+  // Extraction from data.retryAfter, Headers, and plain header records
+  assert.strictEqual(extractRetryAfterMs({ data: { retryAfter: 12 } }), 12_000);
+  assert.strictEqual(
+    extractRetryAfterMs({ meta: { response: { headers: new Headers({ "Retry-After": "9" }) } } }),
+    9_000,
+  );
+  assert.strictEqual(
+    extractRetryAfterMs({ data: { retryAfter: 5 }, headers: { "retry-after": "15" } }),
+    15_000,
+  );
+
+  // React Query retry predicate avoids blind retries on 429 and 503
+  assert.strictEqual(shouldRetryQuery(0, { data: { code: "TOO_MANY_REQUESTS", httpStatus: 429 } }), false);
+  assert.strictEqual(shouldRetryQuery(0, { data: { code: "SERVICE_UNAVAILABLE", httpStatus: 503 } }), false);
+  assert.strictEqual(shouldRetryQuery(0, { data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 } }), true);
+  assert.strictEqual(shouldRetryQuery(1, { data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 } }), false);
+
+  assert.strictEqual(
+    mapActionError({ data: { code: "TOO_MANY_REQUESTS", httpStatus: 429 } }),
+    "Too many requests. Please try again later.",
+  );
+  assert.strictEqual(
+    mapActionError({ data: { code: "SERVICE_UNAVAILABLE", httpStatus: 503 } }),
+    "Service temporarily unavailable. Please try again shortly.",
+  );
+
+  // Controller test: 429 with Retry-After=5s, then 429 with Retry-After=120s (capped at 60s), then 429 exhausting cap
+  const timers = new FakeTimers();
+  const storage = new MemoryStorage();
+  let calls = 0;
+  let errorToasts = 0;
+  const scheduledOffsets: number[] = [];
+  let lastAttemptAt = timers.nowMs;
+
+  const controller = new BuilderAutosaveController({
+    formId: FORM_ID,
+    userId: USER_ID,
+    storage,
+    timers,
+    now: () => timers.nowMs,
+    random: () => 0.5,
+    debounceMs: 400,
+    retryDelaysMs: [1000, 2000, 4000],
+    onError: () => {
+      errorToasts++;
+    },
+    transport: {
+      updateForm: async () => ({ id: FORM_ID }),
+      updateField: async () => {
+        calls++;
+        scheduledOffsets.push(timers.nowMs - lastAttemptAt);
+        lastAttemptAt = timers.nowMs;
+        if (calls === 1) {
+          throw {
+            data: { code: "TOO_MANY_REQUESTS", httpStatus: 429, retryAfter: 5 },
+            message: "Too many requests",
+          };
+        }
+        if (calls === 2) {
+          throw {
+            data: { code: "TOO_MANY_REQUESTS", httpStatus: 429 },
+            meta: { response: { headers: new Headers({ "Retry-After": "120" }) } },
+            message: "Too many requests",
+          };
+        }
+        throw {
+          data: { code: "TOO_MANY_REQUESTS", httpStatus: 429, retryAfter: 3 },
+          message: "Too many requests",
+        };
+      },
+      reorderFields: async () => ({ ok: true }),
+      fetchFormState: defaultFetchFormState(),
+    },
+  });
+
+  controller.initialize(baseForm(), baseFields());
+  controller.queueFieldPatch(FIELD_1_ID, { label: "Rate Limited Edit" });
+
+  // Initial debounced attempt at 400ms
+  await timers.advanceBy(400);
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(controller.getSnapshot().retryCount, 1);
+  assert.strictEqual(controller.getSnapshot().isRetrying, true);
+  assert.ok(loadRecoveryDraft(storage, USER_ID, FORM_ID), "Draft must be saved locally on 429");
+
+  // Should NOT retry before 5000ms (Retry-After: 5)
+  await timers.advanceBy(4500);
+  assert.strictEqual(calls, 1, "Must honor Retry-After=5s floor");
+
+  // Even if user edits again while in 429 cooldown, retryCount must NOT reset
+  controller.queueFieldPatch(FIELD_1_ID, { label: "Rate Limited Edit 2" });
+  assert.strictEqual(controller.getSnapshot().retryCount, 1, "New edit during 429 must not reset retryCount");
+
+  // Retry 1 fires at 5500ms (5000ms + 500ms jitter), i.e. 1000ms after the 4500ms mark
+  await timers.advanceBy(1000);
+  assert.strictEqual(calls, 2);
+  assert.strictEqual(controller.getSnapshot().retryCount, 2, "Repeated 429 must increment retryCount, never reset");
+
+  // Attempt 2 had Retry-After: 120s -> must be capped at MAX_RETRY_DELAY_MS (60,000ms)
+  await timers.advanceBy(MAX_RETRY_DELAY_MS - 1);
+  assert.strictEqual(calls, 2, "Delay capped at 60s should wait full 60s for Retry-After=120s");
+  await timers.advanceBy(1);
+  assert.strictEqual(calls, 3, "Retry 2 must fire at <= 60s cap");
+  assert.strictEqual(controller.getSnapshot().retryCount, 3);
+
+  // Attempt 3 (retryCount=2 -> 3) had retryAfter: 3s (+500ms jitter = 3500ms), then Attempt 4 hits cap (3) and stops
+  await timers.advanceBy(20_000);
+  assert.strictEqual(calls, 4, "Must stop after initial attempt + 3 bounded retries");
+  assert.strictEqual(controller.getSnapshot().retryCount, 3);
+  assert.strictEqual(controller.getSnapshot().isRetrying, false);
+  assert.strictEqual(errorToasts, 1);
+  assert.ok(loadRecoveryDraft(storage, USER_ID, FORM_ID), "Draft must remain preserved after retry cap");
+
+  controller.dispose();
+});
+
+test("Autosave 503 & 429 exhaustion: stops at retry cap, keeps local draft intact, and recovers on manual retry", async () => {
+  const timers = new FakeTimers();
+  const storage = new MemoryStorage();
+  let calls = 0;
+  let failMode: "503" | "429" | "ok" = "503";
+  let onErrorCount = 0;
+
+  const controller = new BuilderAutosaveController({
+    formId: FORM_ID,
+    userId: USER_ID,
+    storage,
+    timers,
+    now: () => timers.nowMs,
+    random: () => 0,
+    debounceMs: 400,
+    retryDelaysMs: [1000, 2000, 4000],
+    onError: () => {
+      onErrorCount++;
+    },
+    transport: {
+      updateForm: async () => ({ id: FORM_ID }),
+      updateField: async () => {
+        calls++;
+        if (failMode === "503") {
+          throw {
+            data: { code: "SERVICE_UNAVAILABLE", httpStatus: 503 },
+            message: "Service temporarily unavailable. Please try again shortly.",
+          };
+        }
+        if (failMode === "429") {
+          throw {
+            data: { code: "TOO_MANY_REQUESTS", httpStatus: 429, retryAfter: 2 },
+            message: "Too many requests. Please try again later.",
+          };
+        }
+        return { id: FIELD_1_ID, updatedAt: "2026-11-25T10:15:00.000Z" };
+      },
+      reorderFields: async () => ({ ok: true }),
+      fetchFormState: defaultFetchFormState(),
+    },
+  });
+
+  controller.initialize(baseForm(), baseFields());
+  controller.queueFieldPatch(FIELD_1_ID, { label: "Preserved Across 503" });
+
+  // Initial + 3 retries = 4 total attempts, then stops
+  await timers.advanceBy(400 + 1000 + 2000 + 4000 + 5000);
+  assert.strictEqual(calls, 4);
+  assert.strictEqual(onErrorCount, 1);
+  assert.strictEqual(controller.getSnapshot().saveState, "error");
+  assert.strictEqual(controller.getSnapshot().isRetrying, false);
+  assert.strictEqual(controller.getSnapshot().hasUnsavedChanges, true);
+  assert.strictEqual(controller.getSnapshot().fields[0]?.label, "Preserved Across 503");
+
+  const draft = loadRecoveryDraft(storage, USER_ID, FORM_ID);
+  assert.ok(draft, "Recovery draft must remain in localStorage after 503 exhaustion");
+  assert.strictEqual(draft.fieldPatches[FIELD_1_ID]?.label, "Preserved Across 503");
+
+  // Manual retry succeeds when backend recovers
+  failMode = "ok";
+  const res = await controller.retry();
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(controller.getSnapshot().saveState, "saved");
+  assert.strictEqual(controller.getSnapshot().retryCount, 0);
+  assert.strictEqual(loadRecoveryDraft(storage, USER_ID, FORM_ID), null);
+
+  controller.dispose();
+});
+
+test("Autosave 503 backoff preservation: user edits during active 503 timer keep retryCount, backoff deadline, recovery draft, and manual retry", async () => {
+  const timers = new FakeTimers();
+  const storage = new MemoryStorage();
+  let calls = 0;
+  let fail503 = true;
+  const savedLabels = new Map<string, string>();
+  const callTimestamps: number[] = [];
+
+  const controller = new BuilderAutosaveController({
+    formId: FORM_ID,
+    userId: USER_ID,
+    storage,
+    timers,
+    now: () => timers.nowMs,
+    random: () => 0.5,
+    debounceMs: 400,
+    retryDelaysMs: [1000, 2000, 4000],
+    transport: {
+      updateForm: async () => ({ id: FORM_ID }),
+      updateField: async (payload) => {
+        calls++;
+        callTimestamps.push(timers.nowMs);
+        if (fail503) {
+          throw {
+            data: { code: "SERVICE_UNAVAILABLE", httpStatus: 503 },
+            message: "Service temporarily unavailable. Please try again shortly.",
+          };
+        }
+        if (payload.label !== undefined) {
+          savedLabels.set(payload.fieldId, payload.label);
+        }
+        return { id: payload.fieldId, updatedAt: "2026-11-27T15:30:00.000Z" };
+      },
+      reorderFields: async () => ({ ok: true }),
+      fetchFormState: defaultFetchFormState(),
+    },
+  });
+
+  controller.initialize(baseForm(), baseFields());
+  controller.queueFieldPatch(FIELD_1_ID, { label: "Field 1 Initial" });
+
+  // First attempt fires after 400ms debounce -> 503; retry 1 scheduled at 1000ms + 100ms jitter = 1100ms
+  await timers.advanceBy(400);
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(controller.getSnapshot().retryCount, 1);
+  assert.strictEqual(controller.getSnapshot().isRetrying, true);
+
+  // User edits a second field 300ms later while retry timer is active
+  await timers.advanceBy(300);
+  controller.queueFieldPatch(FIELD_2_ID, { label: "Field 2 Added During 503" });
+  assert.strictEqual(controller.getSnapshot().retryCount, 1, "Edit during active 503 backoff must not reset retryCount");
+  assert.strictEqual(controller.getSnapshot().isRetrying, true);
+  assert.strictEqual(controller.getSnapshot().fields[1]?.label, "Field 2 Added During 503");
+
+  // Draft contains both edits immediately
+  const midDraft = loadRecoveryDraft(storage, USER_ID, FORM_ID);
+  assert.strictEqual(midDraft?.fieldPatches[FIELD_1_ID]?.label, "Field 1 Initial");
+  assert.strictEqual(midDraft?.fieldPatches[FIELD_2_ID]?.label, "Field 2 Added During 503");
+
+  // Past normal 400ms debounce and 1ms before 1100ms retry deadline -> no early attempt
+  await timers.advanceBy(799);
+  assert.strictEqual(calls, 1, "New edit must not trigger an early retry before scheduled 503 backoff");
+
+  // Advance final 1ms -> retry 1 fires at 1100ms -> 503; retry 2 scheduled at 2000ms + 100ms jitter = 2100ms
+  await timers.advanceBy(1);
+  assert.strictEqual(calls, 2);
+  assert.strictEqual(controller.getSnapshot().retryCount, 2);
+
+  // Multiple further edits during active retry 2 (non-immediate and immediate) still respect active timer & budget
+  await timers.advanceBy(500);
+  controller.queueFieldPatch(FIELD_1_ID, { label: "Field 1 Revised During Backoff" });
+  await timers.advanceBy(500);
+  controller.queueFieldPatch(FIELD_2_ID, { label: "Field 2 Revised During Backoff" }, { immediate: true });
+  assert.strictEqual(controller.getSnapshot().retryCount, 2);
+  assert.strictEqual(calls, 2, "Repeated edits during 503 retry timer must not fire extra requests early");
+
+  // With baseMs=2000 and random=0.5, maxJitter=400 -> jitter=200 -> scheduled delay=2200ms.
+  // 1ms before 2200ms -> still no attempt; final 1ms -> retry 2 fires -> 503; retry 3 at 4400ms.
+  await timers.advanceBy(1199);
+  assert.strictEqual(calls, 2, "Must wait full 2200ms backoff before retry 2");
+  await timers.advanceBy(1);
+  assert.strictEqual(calls, 3);
+  assert.strictEqual(controller.getSnapshot().retryCount, 3);
+
+  // Advance well past final retry -> retry 3 fires at 4100ms -> 503 -> bounded retry budget exhausted (4 total calls)
+  await timers.advanceBy(10_000);
+  assert.strictEqual(calls, 4, "Automatic retries must stay bounded at initial + 3 retries despite multiple user edits");
+  assert.strictEqual(controller.getSnapshot().isRetrying, false);
+  assert.strictEqual(controller.getSnapshot().saveState, "error");
+  assert.strictEqual(controller.getSnapshot().retryCount, 3);
+
+  const finalDraft = loadRecoveryDraft(storage, USER_ID, FORM_ID);
+  assert.strictEqual(finalDraft?.fieldPatches[FIELD_1_ID]?.label, "Field 1 Revised During Backoff");
+  assert.strictEqual(finalDraft?.fieldPatches[FIELD_2_ID]?.label, "Field 2 Revised During Backoff");
+
+  // Server recovers and manual retry succeeds cleanly for both latest edits
+  fail503 = false;
+  const retryResult = await controller.retry();
+  assert.strictEqual(retryResult.ok, true);
+  assert.strictEqual(controller.getSnapshot().saveState, "saved");
+  assert.strictEqual(controller.getSnapshot().retryCount, 0);
+  assert.strictEqual(savedLabels.get(FIELD_1_ID), "Field 1 Revised During Backoff");
+  assert.strictEqual(savedLabels.get(FIELD_2_ID), "Field 2 Revised During Backoff");
+  assert.strictEqual(loadRecoveryDraft(storage, USER_ID, FORM_ID), null);
+
+  controller.dispose();
+});

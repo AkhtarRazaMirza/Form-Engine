@@ -1,9 +1,5 @@
-import { httpLink, httpBatchStreamLink } from "@repo/trpc/client";
+import { httpLink } from "@repo/trpc/client";
 import { env } from "~/env.js";
-
-interface CreateTRPCHttpBatchClientClientOpts {
-  enableStreaming?: boolean;
-}
 
 function getBaseUrl(): string {
   // In the browser, use empty string to make same-origin requests (e.g. /trpc),
@@ -32,9 +28,7 @@ function getBaseUrl(): string {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 
-export const createTRPCHttpBatchClientClient = (opts?: CreateTRPCHttpBatchClientClientOpts) => {
-  const c = opts?.enableStreaming ? httpBatchStreamLink : httpLink;
-
+export const createTRPCHttpBatchClientClient = () => {
   const base = getBaseUrl();
   const url = base
     ? base.endsWith("/trpc")
@@ -42,7 +36,7 @@ export const createTRPCHttpBatchClientClient = (opts?: CreateTRPCHttpBatchClient
       : `${base}/trpc`
     : "/trpc";
 
-  return c({
+  return httpLink({
     url,
     fetch(requestUrl, options) {
       if (typeof AbortController === "undefined") {

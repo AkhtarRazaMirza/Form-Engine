@@ -33,6 +33,7 @@ export interface AutosaveErrorInfo {
   retryable: boolean;
   message: string;
   code?: string;
+  retryAfterMs?: number;
 }
 
 export interface FlushResult {
@@ -120,6 +121,7 @@ export interface AutosaveOptions {
   debounceMs?: number;
   requestTimeoutMs?: number;
   retryDelaysMs?: number[];
+  random?: () => number;
   initialOnline?: boolean;
   onServerCommitted?: () => void;
   onError?: (error: AutosaveErrorInfo) => void;
@@ -148,11 +150,85 @@ export interface AutosaveSnapshot {
 const DEFAULT_DEBOUNCE_MS = 400;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_RETRY_DELAYS_MS = [1000, 2000, 4000];
+export const MAX_RETRY_DELAY_MS = 60_000;
 
 const defaultTimers: TimerAdapter = {
   setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
   clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
+
+function readHeaderValue(headers: unknown, name: string): string | undefined {
+  if (!headers || typeof headers !== "object") return undefined;
+  const maybeHeaders = headers as { get?: unknown };
+  if (typeof maybeHeaders.get === "function") {
+    const val = (maybeHeaders as { get: (k: string) => unknown }).get(name);
+    return typeof val === "string" ? val : undefined;
+  }
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() === target && typeof v === "string") {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+function parseRetryAfterHeaderMs(rawHeader: string | undefined, nowMs: number): number | undefined {
+  if (!rawHeader) return undefined;
+  const trimmed = rawHeader.trim();
+  if (!trimmed) return undefined;
+
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.ceil(seconds * 1000);
+    }
+  }
+
+  const parsedDateMs = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDateMs)) {
+    return Math.max(0, parsedDateMs - nowMs);
+  }
+  return undefined;
+}
+
+export function extractRetryAfterMs(error: unknown, nowMs: number = Date.now()): number | undefined {
+  if (!error || typeof error !== "object") return undefined;
+
+  let bestMs: number | undefined;
+  const considerMs = (candidate: number | undefined) => {
+    if (candidate === undefined || !Number.isFinite(candidate) || candidate < 0) return;
+    bestMs = bestMs === undefined ? candidate : Math.max(bestMs, candidate);
+  };
+
+  const errObj = error as {
+    retryAfter?: unknown;
+    data?: { retryAfter?: unknown };
+    headers?: unknown;
+    response?: { headers?: unknown };
+    meta?: { response?: { headers?: unknown } };
+  };
+
+  const dataRetryAfter = errObj.data?.retryAfter;
+  if (typeof dataRetryAfter === "number" && Number.isFinite(dataRetryAfter) && dataRetryAfter >= 0) {
+    considerMs(Math.ceil(dataRetryAfter * 1000));
+  } else if (typeof dataRetryAfter === "string") {
+    considerMs(parseRetryAfterHeaderMs(dataRetryAfter, nowMs));
+  }
+
+  const topRetryAfter = errObj.retryAfter;
+  if (typeof topRetryAfter === "number" && Number.isFinite(topRetryAfter) && topRetryAfter >= 0) {
+    considerMs(Math.ceil(topRetryAfter * 1000));
+  } else if (typeof topRetryAfter === "string") {
+    considerMs(parseRetryAfterHeaderMs(topRetryAfter, nowMs));
+  }
+
+  considerMs(parseRetryAfterHeaderMs(readHeaderValue(errObj.meta?.response?.headers, "retry-after"), nowMs));
+  considerMs(parseRetryAfterHeaderMs(readHeaderValue(errObj.response?.headers, "retry-after"), nowMs));
+  considerMs(parseRetryAfterHeaderMs(readHeaderValue(errObj.headers, "retry-after"), nowMs));
+
+  return bestMs;
+}
 
 function extractErrorCode(error: unknown): string | undefined {
   if (!error || typeof error !== "object") return undefined;
@@ -182,9 +258,10 @@ function extractMessage(error: unknown): string {
   return "";
 }
 
-export function classifySaveError(error: unknown): AutosaveErrorInfo {
+export function classifySaveError(error: unknown, nowMs: number = Date.now()): AutosaveErrorInfo {
   const code = extractErrorCode(error);
   const httpStatus = extractHttpStatus(error);
+  const retryAfterMs = extractRetryAfterMs(error, nowMs);
   const raw = extractMessage(error);
   const lower = raw.toLowerCase();
 
@@ -243,14 +320,32 @@ export function classifySaveError(error: unknown): AutosaveErrorInfo {
     };
   }
 
+  if (code === "TOO_MANY_REQUESTS" || httpStatus === 429) {
+    return {
+      kind: "transient",
+      retryable: true,
+      code: code ?? "TOO_MANY_REQUESTS",
+      retryAfterMs,
+      message: "Too many save requests. Your changes are kept locally and will retry shortly.",
+    };
+  }
+
+  if (code === "SERVICE_UNAVAILABLE" || httpStatus === 503) {
+    return {
+      kind: "transient",
+      retryable: true,
+      code: code ?? "SERVICE_UNAVAILABLE",
+      retryAfterMs,
+      message: "Server temporarily unavailable. Your changes are kept locally.",
+    };
+  }
+
   if (
     code === "TIMEOUT" ||
-    code === "TOO_MANY_REQUESTS" ||
     code === "INTERNAL_SERVER_ERROR" ||
     code === "BAD_GATEWAY" ||
-    code === "SERVICE_UNAVAILABLE" ||
     code === "GATEWAY_TIMEOUT" ||
-    (httpStatus !== undefined && (httpStatus >= 500 || httpStatus === 408 || httpStatus === 429)) ||
+    (httpStatus !== undefined && (httpStatus >= 500 || httpStatus === 408)) ||
     lower.includes("timeout") ||
     lower.includes("timed out") ||
     lower.includes("abort") ||
@@ -263,6 +358,7 @@ export function classifySaveError(error: unknown): AutosaveErrorInfo {
       kind: "transient",
       retryable: true,
       code,
+      retryAfterMs,
       message: "Connection issue while saving. Your changes are kept locally.",
     };
   }
@@ -271,6 +367,7 @@ export function classifySaveError(error: unknown): AutosaveErrorInfo {
     kind: "transient",
     retryable: true,
     code,
+    retryAfterMs,
     message: "Couldn't save right now. Your changes are kept locally.",
   };
 }
@@ -301,6 +398,7 @@ export class BuilderAutosaveController {
   private readonly debounceMs: number;
   private readonly requestTimeoutMs: number;
   private readonly retryDelaysMs: number[];
+  private readonly random: () => number;
   private readonly onServerCommitted?: () => void;
   private readonly onError?: (error: AutosaveErrorInfo) => void;
 
@@ -345,6 +443,7 @@ export class BuilderAutosaveController {
   private debounceTimer: unknown = null;
   private retryTimer: unknown = null;
   private retryCount = 0;
+  private rateLimitedUntilMs = 0;
   private lastError: AutosaveErrorInfo | null = null;
   private lastSavedAt: number | null = null;
 
@@ -367,6 +466,7 @@ export class BuilderAutosaveController {
     this.debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+    this.random = options.random ?? (() => Math.random());
     this.isOnline = options.initialOnline ?? true;
     this.onServerCommitted = options.onServerCommitted;
     this.onError = options.onError;
@@ -508,18 +608,7 @@ export class BuilderAutosaveController {
     this.prunePendingFormPatch();
 
     if (hasKeys(this.pendingFormPatch)) {
-      this.latestRevision += 1;
-      if (this.lastError && this.lastError.kind !== "conflict") {
-        this.lastError = null;
-      }
-      this.retryCount = 0;
-      this.clearRetryTimer();
-      this.persistRecoveryDraft();
-      if (options?.immediate) {
-        void this.flush({ forceRetry: true });
-      } else {
-        this.scheduleDebounce();
-      }
+      this.schedulePendingEdit(Boolean(options?.immediate));
     } else {
       this.persistRecoveryDraft();
       if (!this.hasUnsavedWork() && !this.isDispatching) {
@@ -567,18 +656,7 @@ export class BuilderAutosaveController {
     this.prunePendingFieldPatch(fieldId);
 
     if (this.pendingFieldPatches.has(fieldId)) {
-      this.latestRevision += 1;
-      if (this.lastError && this.lastError.kind !== "conflict") {
-        this.lastError = null;
-      }
-      this.retryCount = 0;
-      this.clearRetryTimer();
-      this.persistRecoveryDraft();
-      if (options?.immediate) {
-        void this.flush({ forceRetry: true });
-      } else {
-        this.scheduleDebounce();
-      }
+      this.schedulePendingEdit(Boolean(options?.immediate));
     } else {
       this.persistRecoveryDraft();
       if (!this.hasUnsavedWork() && !this.isDispatching) {
@@ -614,21 +692,38 @@ export class BuilderAutosaveController {
       this.pendingOrderBaseUpdatedAt = toIsoTimestamp(this.serverForm?.updatedAt);
       this.pendingOrderBaseline = [...currentServerOrder];
     }
+    this.schedulePendingEdit(options?.immediate ?? true);
+
+    this.emit();
+  }
+
+  private isBackoffProtectedError(error: AutosaveErrorInfo | null): boolean {
+    return error?.code === "TOO_MANY_REQUESTS" || error?.code === "SERVICE_UNAVAILABLE";
+  }
+
+  private schedulePendingEdit(immediate: boolean): void {
     this.latestRevision += 1;
-    if (this.lastError && this.lastError.kind !== "conflict") {
-      this.lastError = null;
+    const isBackoffActive =
+      this.isBackoffProtectedError(this.lastError) || this.now() < this.rateLimitedUntilMs;
+
+    if (!isBackoffActive) {
+      if (this.lastError && this.lastError.kind !== "conflict") {
+        this.lastError = null;
+      }
+      this.retryCount = 0;
+      this.clearRetryTimer();
     }
-    this.retryCount = 0;
-    this.clearRetryTimer();
+
     this.persistRecoveryDraft();
 
-    if (options?.immediate ?? true) {
-      void this.flush({ forceRetry: true });
+    if (immediate) {
+      void this.flush({ forceRetry: !isBackoffActive });
+    } else if (isBackoffActive && this.retryTimer !== null) {
+      // Keep the active 429 / 503 retry timer rather than resetting backoff.
+      return;
     } else {
       this.scheduleDebounce();
     }
-
-    this.emit();
   }
 
   public cancelFieldPending(fieldId: string): void {
@@ -694,6 +789,7 @@ export class BuilderAutosaveController {
     if (options?.forceRetry) {
       this.clearRetryTimer();
       this.retryCount = 0;
+      this.rateLimitedUntilMs = 0;
       this.lastError = null;
     }
 
@@ -1047,10 +1143,15 @@ export class BuilderAutosaveController {
 
   private scheduleDebounce(): void {
     this.clearDebounceTimer();
+    const cooldownRemainingMs = Math.max(0, this.rateLimitedUntilMs - this.now());
+    const delayMs = Math.min(MAX_RETRY_DELAY_MS, Math.max(this.debounceMs, cooldownRemainingMs));
     this.debounceTimer = this.timers.setTimeout(() => {
       this.debounceTimer = null;
+      if (this.isBackoffProtectedError(this.lastError)) {
+        this.lastError = null;
+      }
       void this.flush();
-    }, this.debounceMs);
+    }, delayMs);
   }
 
   private clearDebounceTimer(): void {
@@ -1434,6 +1535,7 @@ export class BuilderAutosaveController {
               break;
             }
             this.retryCount = 0;
+            this.rateLimitedUntilMs = 0;
             this.lastError = null;
             this.emit();
             if (!this.hasPersistablePendingWork()) {
@@ -1443,22 +1545,9 @@ export class BuilderAutosaveController {
             const isStale = !(err instanceof SaveTimeoutError) && reconAttemptToken !== this.activeAttemptToken;
             if (this.disposed || isStale) continue;
 
-            const classified = classifySaveError(err);
+            const classified = classifySaveError(err, this.now());
             this.persistRecoveryDraft();
-            if (classified.retryable && this.isOnline && this.retryCount < this.retryDelaysMs.length) {
-              const delayMs =
-                this.retryDelaysMs[this.retryCount] ??
-                this.retryDelaysMs[this.retryDelaysMs.length - 1] ??
-                1000;
-              this.retryCount += 1;
-              this.lastError = classified;
-              this.clearRetryTimer();
-              this.retryTimer = this.timers.setTimeout(() => {
-                this.retryTimer = null;
-                if (!this.disposed && this.isOnline) {
-                  void this.drainLoop();
-                }
-              }, delayMs);
+            if (this.tryScheduleRetry(classified)) {
               break;
             }
             this.lastError = classified;
@@ -1619,6 +1708,7 @@ export class BuilderAutosaveController {
             this.persistedRevision = Math.max(this.persistedRevision, attemptRevision);
           }
           this.retryCount = 0;
+          this.rateLimitedUntilMs = 0;
           this.lastError = null;
           this.lastSavedAt = this.now();
           this.persistRecoveryDraft();
@@ -1646,7 +1736,7 @@ export class BuilderAutosaveController {
             continue;
           }
 
-          const classified = classifySaveError(err);
+          const classified = classifySaveError(err, this.now());
 
           if (classified.kind === "not_found" && nextKind.type === "field") {
             this.pendingFieldPatches.delete(nextKind.fieldId);
@@ -1655,20 +1745,7 @@ export class BuilderAutosaveController {
 
           this.persistRecoveryDraft();
 
-          if (classified.retryable && this.isOnline && this.retryCount < this.retryDelaysMs.length) {
-            const delayMs =
-              this.retryDelaysMs[this.retryCount] ??
-              this.retryDelaysMs[this.retryDelaysMs.length - 1] ??
-              1000;
-            this.retryCount += 1;
-            this.lastError = classified;
-            this.clearRetryTimer();
-            this.retryTimer = this.timers.setTimeout(() => {
-              this.retryTimer = null;
-              if (!this.disposed && this.isOnline && (this.hasPersistablePendingWork() || this.pendingTimeoutReconciliation !== null)) {
-                void this.drainLoop();
-              }
-            }, delayMs);
+          if (this.tryScheduleRetry(classified)) {
             break;
           }
 
@@ -1682,6 +1759,54 @@ export class BuilderAutosaveController {
       this.emit();
       this.resolveIdleWaiters();
     }
+  }
+
+  private computeRetryDelayMs(classified: AutosaveErrorInfo): number {
+    const stepBackoffMs =
+      this.retryDelaysMs[this.retryCount] ??
+      this.retryDelaysMs[this.retryDelaysMs.length - 1] ??
+      1000;
+
+    if (
+      classified.code === "TOO_MANY_REQUESTS" ||
+      classified.code === "SERVICE_UNAVAILABLE" ||
+      classified.retryAfterMs !== undefined
+    ) {
+      const baseMs = Math.max(stepBackoffMs, classified.retryAfterMs ?? 0);
+      const maxJitterMs = Math.min(1000, Math.round(baseMs * 0.2));
+      const jitterMs = Math.floor(this.random() * (maxJitterMs + 1));
+      return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, baseMs + jitterMs));
+    }
+
+    const maxJitterMs = Math.min(150, Math.round(stepBackoffMs * 0.15));
+    const jitterMs = Math.floor(this.random() * (maxJitterMs + 1));
+    return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, stepBackoffMs - jitterMs));
+  }
+
+  private tryScheduleRetry(classified: AutosaveErrorInfo): boolean {
+    if (!classified.retryable || !this.isOnline || this.retryCount >= this.retryDelaysMs.length) {
+      return false;
+    }
+
+    const delayMs = this.computeRetryDelayMs(classified);
+    if (this.isBackoffProtectedError(classified)) {
+      this.rateLimitedUntilMs = Math.max(this.rateLimitedUntilMs, this.now() + delayMs);
+    }
+
+    this.retryCount += 1;
+    this.lastError = classified;
+    this.clearRetryTimer();
+    this.retryTimer = this.timers.setTimeout(() => {
+      this.retryTimer = null;
+      if (
+        !this.disposed &&
+        this.isOnline &&
+        (this.hasPersistablePendingWork() || this.pendingTimeoutReconciliation !== null)
+      ) {
+        void this.drainLoop();
+      }
+    }, delayMs);
+    return true;
   }
 
   private pickNextWorkUnit():
