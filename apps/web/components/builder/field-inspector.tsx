@@ -20,7 +20,6 @@ import { FIELD_TYPE_LIST, type FieldType } from "~/lib/field-types";
 import { cn } from "~/lib/utils";
 
 const LABEL_MAX = 100;
-const AUTOSAVE_DELAY = 400;
 
 export interface FieldPatch {
   label?: string;
@@ -31,18 +30,23 @@ export interface FieldPatch {
 }
 
 /**
- * Edits autosave on a short debounce. Remount this per field (key={field.id})
- * so local state always reflects the selected field.
+ * Edits delegate debouncing, coalescing, and concurrency control to the
+ * builder's autosave controller so switching fields or unmounting never
+ * discards pending edits.
  */
 export function FieldInspector({
   field,
   onPatch,
+  onFlush,
   onDelete,
+  labelInvalid = false,
   variant = "rail",
 }: {
   field: BuilderField;
-  onPatch: (patch: FieldPatch) => void;
+  onPatch: (patch: FieldPatch, immediate?: boolean) => void;
+  onFlush?: () => void;
   onDelete: () => void;
+  labelInvalid?: boolean;
   variant?: "rail" | "sheet";
 }) {
   const [draft, setDraft] = React.useState({
@@ -53,21 +57,33 @@ export function FieldInspector({
     isRequired: field.isRequired,
   });
 
-  const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const onPatchRef = React.useRef(onPatch);
-  onPatchRef.current = onPatch;
+  const onFlushRef = React.useRef(onFlush);
+  onFlushRef.current = onFlush;
 
-  const queue = React.useCallback((patch: FieldPatch) => {
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => onPatchRef.current(patch), AUTOSAVE_DELAY);
+  // Keep draft aligned if the field changes externally (e.g., recovery restore or server reload).
+  React.useEffect(() => {
+    setDraft({
+      label: field.label,
+      type: field.type as FieldType,
+      description: field.description ?? "",
+      placeholder: field.placeholder ?? "",
+      isRequired: field.isRequired,
+    });
+  }, [
+    field.id,
+    field.label,
+    field.type,
+    field.description,
+    field.placeholder,
+    field.isRequired,
+  ]);
+
+  // Flush pending edits when switching fields or closing the inspector rather than dropping them.
+  React.useEffect(() => {
+    return () => {
+      onFlushRef.current?.();
+    };
   }, []);
-
-  React.useEffect(
-    () => () => {
-      if (timer.current) clearTimeout(timer.current);
-    },
-    [],
-  );
 
   const update = <K extends keyof typeof draft>(
     key: K,
@@ -81,15 +97,11 @@ export function FieldInspector({
         ? ({ [key]: (value as string).trim() || null } as FieldPatch)
         : ({ [key]: value } as FieldPatch);
 
-    if (immediate) {
-      if (timer.current) clearTimeout(timer.current);
-      onPatchRef.current(patch);
-    } else {
-      queue(patch);
-    }
+    onPatch(patch, immediate);
   };
 
   const supportsPlaceholder = draft.type !== "YES_NO";
+  const showEmptyLabelWarning = labelInvalid || draft.label.trim().length === 0;
 
   return (
     <div className={cn("flex h-full flex-col", variant === "sheet" && "pb-6")}>
@@ -114,9 +126,14 @@ export function FieldInspector({
             id="insp-label"
             value={draft.label}
             maxLength={LABEL_MAX}
+            aria-invalid={showEmptyLabelWarning}
             onChange={(event) => update("label", event.target.value)}
+            onBlur={() => onFlushRef.current?.()}
             placeholder="Question or label"
           />
+          {showEmptyLabelWarning && (
+            <p className="text-[11px] text-danger">Label cannot be empty.</p>
+          )}
         </div>
 
         <div className="space-y-2">
@@ -150,6 +167,7 @@ export function FieldInspector({
             rows={2}
             value={draft.description}
             onChange={(event) => update("description", event.target.value)}
+            onBlur={() => onFlushRef.current?.()}
             placeholder="Shown beneath the label"
           />
         </div>
@@ -163,6 +181,7 @@ export function FieldInspector({
               id="insp-placeholder"
               value={draft.placeholder}
               onChange={(event) => update("placeholder", event.target.value)}
+              onBlur={() => onFlushRef.current?.()}
               placeholder="Example answer"
             />
           </div>

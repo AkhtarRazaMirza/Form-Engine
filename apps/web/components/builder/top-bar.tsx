@@ -9,15 +9,23 @@ import { Button } from "~/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip";
 import { StatusChip } from "~/components/primitives/chip";
 import { publicFormUrl } from "~/components/forms/form-actions";
+import type { AutosaveErrorInfo, SaveState } from "~/lib/builder-autosave";
 import { cn } from "~/lib/utils";
 
-export type SaveState = "saved" | "saving" | "error";
+export type { SaveState };
 
 export function BuilderTopBar({
   formId,
   title,
   status,
   saveState,
+  saveError,
+  isRetrying = false,
+  onRetry,
+  onReload,
+  onKeepMine,
+  onUseServer,
+  onSignIn,
   fieldCount,
   onRename,
   onTogglePublish,
@@ -27,6 +35,13 @@ export function BuilderTopBar({
   title: string;
   status: "DRAFT" | "PUBLISHED";
   saveState: SaveState;
+  saveError?: AutosaveErrorInfo | null;
+  isRetrying?: boolean;
+  onRetry?: () => void;
+  onReload?: () => void;
+  onKeepMine?: () => void;
+  onUseServer?: () => void;
+  onSignIn?: () => void;
   fieldCount: number;
   onRename: (title: string) => void;
   onTogglePublish: () => void;
@@ -62,7 +77,16 @@ export function BuilderTopBar({
 
       <div className="ml-1 flex shrink-0 items-center gap-2">
         <StatusChip status={status} />
-        <SaveIndicator state={saveState} />
+        <SaveIndicator
+          state={saveState}
+          error={saveError}
+          isRetrying={isRetrying}
+          onRetry={onRetry}
+          onReload={onReload}
+          onKeepMine={onKeepMine}
+          onUseServer={onUseServer}
+          onSignIn={onSignIn}
+        />
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -140,6 +164,8 @@ function InlineTitle({ title, onRename }: { title: string; onRename: (title: str
   const [editing, setEditing] = React.useState(false);
   const [draft, setDraft] = React.useState(title);
   const inputRef = React.useRef<HTMLInputElement>(null);
+  const stateRef = React.useRef({ editing: false, draft: title, title, onRename });
+  stateRef.current = { editing, draft, title, onRename };
 
   React.useEffect(() => {
     if (!editing) setDraft(title);
@@ -148,6 +174,17 @@ function InlineTitle({ title, onRename }: { title: string; onRename: (title: str
   React.useEffect(() => {
     if (editing) inputRef.current?.select();
   }, [editing]);
+
+  React.useEffect(() => {
+    return () => {
+      const current = stateRef.current;
+      if (!current.editing) return;
+      const next = current.draft.trim();
+      if (next && next !== current.title) {
+        current.onRename(next);
+      }
+    };
+  }, []);
 
   const commit = () => {
     const next = draft.trim();
@@ -201,27 +238,107 @@ function InlineTitle({ title, onRename }: { title: string; onRename: (title: str
   );
 }
 
-function SaveIndicator({ state }: { state: SaveState }) {
+function SaveIndicator({
+  state,
+  error,
+  isRetrying,
+  onRetry,
+  onReload,
+  onKeepMine,
+  onUseServer,
+  onSignIn,
+}: {
+  state: SaveState;
+  error?: AutosaveErrorInfo | null;
+  isRetrying?: boolean;
+  onRetry?: () => void;
+  onReload?: () => void;
+  onKeepMine?: () => void;
+  onUseServer?: () => void;
+  onSignIn?: () => void;
+}) {
   if (state === "saving") {
     return (
-      <span className="mono-label hidden items-center gap-1.5 text-ink-4 sm:inline-flex">
+      <span className="mono-label hidden items-center gap-1.5 text-ink-4 sm:inline-flex" role="status">
         <Loader2 className="size-3 animate-spin" />
         Saving
       </span>
     );
   }
 
-  if (state === "error") {
+  if (state === "unsaved") {
     return (
-      <span className="mono-label hidden items-center gap-1.5 text-danger sm:inline-flex">
-        <span className="size-1.5 rounded-full bg-danger" />
-        Not saved
+      <span className="mono-label hidden items-center gap-1.5 text-ink-3 sm:inline-flex" role="status">
+        <span className="size-1.5 rounded-full bg-amber-400" />
+        Unsaved
+      </span>
+    );
+  }
+
+  if (state === "error") {
+    const label =
+      error?.kind === "unauthorized"
+        ? "Session expired"
+        : error?.kind === "conflict"
+          ? "Conflict"
+          : isRetrying
+            ? "Retrying…"
+            : "Not saved";
+
+    const isConflict = error?.kind === "conflict";
+    const actionLabel =
+      error?.kind === "unauthorized"
+        ? "Sign in"
+        : isConflict
+          ? "Keep mine"
+          : "Retry";
+
+    const handleAction =
+      error?.kind === "unauthorized"
+        ? onSignIn
+        : isConflict
+          ? (onKeepMine ?? onRetry)
+          : onRetry;
+
+    const handleSecondary = isConflict ? (onUseServer ?? onReload) : undefined;
+
+    return (
+      <span className="inline-flex items-center gap-1.5" role="alert">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="mono-label inline-flex items-center gap-1.5 text-danger">
+              <span className="size-1.5 rounded-full bg-danger" />
+              <span className="hidden sm:inline">{label}</span>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">
+            {error?.message ?? "Changes could not be saved yet."}
+          </TooltipContent>
+        </Tooltip>
+        {handleAction && !isRetrying && (
+          <button
+            type="button"
+            onClick={handleAction}
+            className="mono-label rounded border border-danger/30 bg-danger/10 px-1.5 py-0.5 text-[10px] text-danger transition-colors hover:bg-danger/20"
+          >
+            {actionLabel}
+          </button>
+        )}
+        {handleSecondary && !isRetrying && (
+          <button
+            type="button"
+            onClick={handleSecondary}
+            className="mono-label rounded border border-hairline bg-raised px-1.5 py-0.5 text-[10px] text-ink-3 transition-colors hover:text-ink"
+          >
+            Use server
+          </button>
+        )}
       </span>
     );
   }
 
   return (
-    <span className="mono-label hidden items-center gap-1.5 text-ink-4 sm:inline-flex">
+    <span className="mono-label hidden items-center gap-1.5 text-ink-4 sm:inline-flex" role="status">
       <span className="size-1.5 rounded-full bg-brand/60" />
       Saved
     </span>

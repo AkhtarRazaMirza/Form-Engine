@@ -17,6 +17,7 @@ import { formFieldsTable } from "./form-field";
 export interface FormSubmissionValue {
     formFieldId: string
     value: string
+    type?: string
 }
 
 export type FormSubmissionValueRow = FormSubmissionValue[]

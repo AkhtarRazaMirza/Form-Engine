@@ -43,6 +43,13 @@
       "when": 1786292382404,
       "tag": "0005_eminent_barracuda",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795677541624,
+      "tag": "0006_magenta_sleepwalker",
+      "breakpoints": true
     }
   ]
 }

@@ -10,7 +10,7 @@ import { EmptyState, Panel } from "~/components/primitives/layout";
 import { absoluteTime, relativeTime, toDate } from "~/lib/date";
 import { byFieldIndex, fieldTypeMeta } from "~/lib/field-types";
 
-import { downloadCsv, safeFilename, toCsv } from "~/lib/csv";
+import { downloadCsv, safeFilename, toCsv, isAnswerSafe } from "~/lib/csv";
 import { cn } from "~/lib/utils";
 
 export interface ResponseField {
@@ -24,8 +24,10 @@ export interface ResponseField {
 export interface ResponseRecord {
   id: string;
   createdAt: Date | string | null;
-  values: { formFieldId: string; value: string }[] | null;
+  values: { formFieldId: string; value: string; type?: string }[] | null;
 }
+
+export { isAnswerSafe, CONFIRMED_SAFE_TYPES } from "~/lib/csv";
 
 /**
  * Master–detail rather than a grid. A submission is a set of answers to read,
@@ -55,9 +57,14 @@ export function ResponsesExplorer({
     const needle = query.trim().toLowerCase();
     if (!needle) return submissions;
     return submissions.filter((submission) =>
-      (submission.values ?? []).some((value) => value.value.toLowerCase().includes(needle)),
+      (submission.values ?? []).some((item) => {
+        const field = fieldById.get(item.formFieldId);
+        // Fail-closed: never index unknown, legacy, or sensitive answers in search
+        if (!isAnswerSafe(item, field?.type)) return false;
+        return item.value.toLowerCase().includes(needle);
+      }),
     );
-  }, [submissions, query]);
+  }, [submissions, query, fieldById]);
 
   // Keep a selection in view as filters change, without fighting the user.
   React.useEffect(() => {
@@ -82,15 +89,28 @@ export function ResponsesExplorer({
   }, [submissions]);
 
   const exportCsv = () => {
-    const headers = ["Submitted at", ...orderedFields.map((field) => field.label)];
+    // PASSWORD-type answers must NEVER be included in CSV exports
+    const exportableFields = orderedFields.filter((field) => field.type !== "PASSWORD");
+    const headers = ["Submitted at", ...exportableFields.map((field) => field.label)];
+    const fieldTypes = ["DATETIME", ...exportableFields.map((field) => field.type)];
+
     const rows = submissions.map((submission) => {
-      const map = new Map((submission.values ?? []).map((value) => [value.formFieldId, value.value]));
+      const map = new Map(
+        (submission.values ?? []).map((item) => [item.formFieldId, item]),
+      );
       return [
         toDate(submission.createdAt)?.toISOString() ?? "",
-        ...orderedFields.map((field) => map.get(field.id) ?? ""),
+        ...exportableFields.map((field) => {
+          const item = map.get(field.id);
+          if (!item) return "";
+          // Fail-closed: only export if explicitly verified safe by snapshot
+          if (!isAnswerSafe(item, field.type)) return "";
+          return item.value;
+        }),
       ];
     });
-    downloadCsv(`${safeFilename(formTitle)}-responses`, toCsv(headers, rows));
+
+    downloadCsv(`${safeFilename(formTitle)}-responses`, toCsv(headers, rows, fieldTypes));
   };
 
   if (isLoading) {
@@ -247,11 +267,13 @@ function ResponseDetail({
   orderedFields: ResponseField[];
   fieldById: Map<string, ResponseField>;
 }) {
-  const answers = new Map((submission.values ?? []).map((value) => [value.formFieldId, value.value]));
+  const answers = new Map(
+    (submission.values ?? []).map((item) => [item.formFieldId, item]),
+  );
 
   // A field deleted after this response was collected leaves an answer with no
   // label anywhere in the system. Showing it as orphaned beats dropping it.
-  const orphans = (submission.values ?? []).filter((value) => !fieldById.has(value.formFieldId));
+  const orphans = (submission.values ?? []).filter((item) => !fieldById.has(item.formFieldId));
 
   return (
     <article className="p-5 md:p-6">
@@ -262,8 +284,9 @@ function ResponseDetail({
 
       <dl className="space-y-5">
         {orderedFields.map((field) => {
-          const answer = answers.get(field.id);
+          const item = answers.get(field.id);
           const meta = fieldTypeMeta(field.type);
+          const safe = item ? isAnswerSafe(item, field.type) : false;
 
           return (
             <div key={field.id}>
@@ -274,21 +297,31 @@ function ResponseDetail({
               <dd
                 className={cn(
                   "text-[15px] leading-relaxed break-words",
-                  answer ? "text-ink" : "text-ink-4 italic",
+                  item ? "text-ink" : "text-ink-4 italic",
                 )}
               >
-                {answer ? formatAnswer(field.type, answer) : "No answer"}
+                {item
+                  ? safe
+                    ? formatAnswer(field.type, item.value)
+                    : "••••••••"
+                  : "No answer"}
               </dd>
             </div>
           );
         })}
 
-        {orphans.map((value) => (
-          <div key={value.formFieldId}>
-            <dt className="mono-label mb-1.5 text-warning">Removed field</dt>
-            <dd className="text-[15px] leading-relaxed break-words text-ink-2">{value.value}</dd>
-          </div>
-        ))}
+        {orphans.map((item) => {
+          const safe = isAnswerSafe(item, undefined);
+
+          return (
+            <div key={item.formFieldId}>
+              <dt className="mono-label mb-1.5 text-warning">Removed field</dt>
+              <dd className="text-[15px] leading-relaxed break-words text-ink-2">
+                {safe ? item.value : "••••••••"}
+              </dd>
+            </div>
+          );
+        })}
       </dl>
     </article>
   );
@@ -300,16 +333,21 @@ function formatAnswer(type: string, value: string): string {
     if (value === "no") return "No";
   }
   // Never echo a submitted secret back into the dashboard in plain text.
-  if (type === "PASSWORD") return "•".repeat(Math.min(value.length, 12));
+  if (type === "PASSWORD" || value === "••••••••") return "••••••••";
   return value;
 }
 
 function firstAnswer(submission: ResponseRecord, orderedFields: ResponseField[]): string | null {
-  const answers = new Map((submission.values ?? []).map((value) => [value.formFieldId, value.value]));
+  const answers = new Map(
+    (submission.values ?? []).map((item) => [item.formFieldId, item]),
+  );
   for (const field of orderedFields) {
     if (field.type === "PASSWORD") continue;
-    const answer = answers.get(field.id);
-    if (answer) return formatAnswer(field.type, answer);
+    const item = answers.get(field.id);
+    if (!item) continue;
+    // Fail-closed: only preview answers with verified non-sensitive snapshot
+    if (!isAnswerSafe(item, field.type)) continue;
+    return formatAnswer(field.type, item.value);
   }
   return null;
 }

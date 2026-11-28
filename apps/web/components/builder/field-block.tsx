@@ -20,6 +20,7 @@ export interface BuilderField {
   placeholder?: string | null;
   isRequired: boolean;
   index: string;
+  updatedAt?: Date | string | null;
 }
 
 /**

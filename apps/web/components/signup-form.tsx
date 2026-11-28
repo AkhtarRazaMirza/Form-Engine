@@ -14,6 +14,17 @@ import {
 } from "~/components/ui/field";
 import { Input } from "~/components/ui/input";
 import { useSignup } from "~/hooks/api/auth";
+import {
+  ALLOWED_REGISTRATION_ERROR_MESSAGES,
+  GENERIC_REGISTRATION_ERROR_MESSAGE,
+  sanitizeSignupErrorMessage,
+} from "~/lib/errors";
+
+export {
+  ALLOWED_REGISTRATION_ERROR_MESSAGES,
+  GENERIC_REGISTRATION_ERROR_MESSAGE,
+  sanitizeSignupErrorMessage,
+};
 
 type SignupFormValues = {
   name: string;
@@ -54,8 +65,7 @@ export function SignupForm({ className, ...props }: React.ComponentProps<"form">
       });
       router.replace("/dashboard");
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to create account. Please try again.";
-      setErrorMessage(msg);
+      setErrorMessage(sanitizeSignupErrorMessage(err));
     }
   };
 
