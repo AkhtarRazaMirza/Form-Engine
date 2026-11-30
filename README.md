@@ -1,175 +1,182 @@
 # Form Engine
 
-Form Engine is a full-stack form builder built around a visual editing workflow: create a form, add and reorder fields, publish it, share the public URL, and read the responses — all from the same workspace. The product in the UI ships under the name **Fieldwork**; this repository is the project that runs it.
+**Form Engine** is a full-stack form builder for creating, publishing, sharing, and managing forms from one workspace. The product UI is branded as **Fieldwork**.
 
-Next.js 16 • React 19 • TypeScript • tRPC • Express 5 • PostgreSQL • Drizzle ORM • Tailwind CSS 4 • Turborepo • pnpm
+Built as a TypeScript monorepo with a Next.js frontend, Express API, tRPC, PostgreSQL, and Drizzle ORM.
 
-## What it does
+## Overview
 
-Sign up, build a form field by field in a drag-and-drop canvas, flip it to "Published", send people the `/form/<id>` link, and watch the answers collect on a responses page. Everything from the first click on "New form" to the last exported response happens inside the product.
+Form Engine lets form owners create a form, configure its fields, publish it, share a public link, and review incoming responses.
 
-- **Create forms** — a new form starts with a title and optional description, then drops you straight into the builder. Rename, duplicate, or delete it from the forms library; duplicating copies the fields and resets the copy to a draft.
-- **Build forms** — five field types (short text, number, email, yes/no, password) from a palette. Each field has a label, optional help text, placeholder, and required flag. Fields render live as respondents will see them.
-- **Reorder fields** — drag-and-drop, or keyboard: arrows select, Delete removes, `1`–`5` insert field types, `⌘D` duplicates.
-- **Publish and share** — one button flips a form between draft and published. Published forms expose a public link; drafts are never reachable by strangers.
-- **Read responses** — a workspace-wide responses view, a per-form master-detail explorer with search across answers, and a client-side CSV export.
-- **Keep an eye on things** — the dashboard shows form/response counts, a 14-day submission chart, and a recent-activity feed.
+### Core features
 
-## Why I built this
-
-I wanted to see what a form product looks like when the editor, the publishing step, and the response-reading side are treated as one continuous flow instead of separate CRUD screens. It was also a deliberate chance to build a full-stack TypeScript monorepo end to end — tRPC for the API, Drizzle for the schema, Turborepo to keep the boundaries honest — and to spend real effort on the parts that usually get skipped, like the keyboard workflow in the builder and how password answers are handled on the responses page.
+- **Visual form builder** — create forms with short-text, number, email, yes/no, and password fields.
+- **Field management** — configure labels, descriptions, placeholders, required fields, and field order.
+- **Keyboard and drag-and-drop workflows** — reorder fields visually or use keyboard shortcuts.
+- **Publishing workflow** — keep forms in draft or publish them to accept public submissions.
+- **Response management** — browse submissions in a workspace-wide view or a per-form explorer.
+- **Search and previews** — find responses while applying privacy rules to sensitive answers.
+- **CSV export** — export eligible response data with spreadsheet formula-injection protections.
+- **Dashboard analytics** — view form and response counts, submission activity, and recent activity.
 
 ## Engineering highlights
 
-**One tRPC router, two API surfaces.** The router in `packages/trpc/server` is mounted by the Express app as a classic tRPC endpoint (`/trpc`) and, via `trpc-to-openapi`, as a REST-style OpenAPI endpoint (`/api`) with a generated spec at `/openapi.json` and a Scalar docs UI at `/docs`. `ServerRouter` is inferred into the React client, so an input or output schema change type-errors at every call site in the web app. The router is the single source of truth for the API contract.
+### Type-safe API with two HTTP surfaces
 
-**Type-safe boundaries in a pnpm/Turborepo workspace.** `apps/web` owns the UI, `apps/api` owns the HTTP server, and `packages/*` own everything shared: `database` (Drizzle schema + client), `services` (data access), `trpc` (router, context, auth middleware), `logger` (winston). The web app never touches SQL, and the router never talks to Postgres directly.
+A single tRPC router defines the API contract. It is exposed through the Express server as:
+- A tRPC endpoint at `/trpc`.
+- REST-style OpenAPI routes at `/api`, with the generated specification at `/openapi.json` and interactive Scalar documentation at `/docs`.
 
-**Sessions as httpOnly cookies, not localStorage.** Sign-in and sign-up set a JWT session on an `httpOnly` cookie (`sameSite: lax`, `secure` in production) on the API origin — the mutation response body carries only the user id. The `authenticatedProcedure` middleware reads the cookie and resolves `ctx.user.id`; the client sends the cookie with `credentials: include` on every request. Nothing session-related ever reaches JavaScript.
+The inferred `ServerRouter` type is shared with the React client to keep API inputs and outputs aligned across the application.
 
-**Authorization is checked per request, not per page.** Every protected mutation and every submissions read runs an ownership check against `created_by` (`verifyFormOwnership`) or through the owning form (`verifyFieldOwnership`) before touching data, and returns `FORBIDDEN` otherwise. `listForms`, dashboard stats, and recent submissions are all scoped to the authenticated user id, so nothing leaks across accounts.
+### Monorepo boundaries
 
-**Public and private are two different code paths.** `getForm` is public but deliberately narrow: a draft form returns only its shell with an empty field list unless the viewer is the owner, so a stranger can't discover unpublished field structure. `submitForm` rejects anything that isn't `PUBLISHED`. The public form UI is a separate, rail-less route (`/form/[id]`).
+The pnpm/Turborepo workspace separates responsibilities:
+- `apps/web` — Next.js application and user interface.
+- `apps/api` — Express HTTP server, CORS, cookies, and API mounts.
+- `packages/trpc` — routers, request context, and authentication middleware.
+- `packages/services` — application services, validation, and data access.
+- `packages/database` — Drizzle schema, migrations, and PostgreSQL client.
+- `packages/logger` — shared application logging.
 
-**Field ordering that doesn't renumber everything.** Fields carry a fractional numeric `index` and a `UNIQUE(form_id, index)` constraint. New fields slot in at `max + 1`, so an insert never requires rewriting the rest of the form. Reordering validates that the request is an exact permutation of the form's field ids and rewrites indices in two phases inside a transaction — parking rows on negative values first — so it never collides with the unique constraint.
+The web application does not query SQL directly, and database access is kept in the service/data layer.
 
-**Deletes and duplicates run as transactions.** Foreign keys are `ON DELETE NO ACTION`, so `deleteForm` removes submissions and fields before the form itself. `duplicateForm` copies the form and its fields in one transaction, resets the copy to `DRAFT`, and truncates the title to fit `varchar(55)`.
+### Authorization and data integrity
 
-**Dashboard numbers come from SQL, not client math.** Stats queries use `count(*) filter (where ...)` for the 7-day windows and `generate_series` to produce a zero-filled 14-day day series. The forms list computes `fieldCount` and `submissionCount` over `count(distinct id)` so two left joins can't multiply rows.
+- Protected procedures check resource ownership on the server, not only in the UI.
+- Form and field operations verify that resources belong to the authenticated user.
+- Field reordering validates the requested field IDs and uses a database transaction.
+- Form deletion and duplication use transactions to keep related records consistent.
+- Draft forms do not expose their field structure to public visitors.
+- Public submissions are accepted only for published forms.
 
-**Optimistic drag-and-drop ordering.** The builder keeps a local order state so a drag settles instantly, fires the reorder mutation, and only drops the local order once the refetch returns — the server stays the source of truth.
+## Security and privacy
 
-**CSV export done client-side.** The responses view serializes what it has already fetched — no export endpoint needed. Cells leading with `= + - @` are quoted to blunt spreadsheet formula injection, and the file gets a BOM so Excel reads UTF-8.
+Security controls are implemented at multiple layers:
 
-## Security
+- **Account passwords:** new passwords use Node.js `crypto.scrypt` with random salts and versioned parameters. Legacy HMAC-SHA256 hashes are supported for verification and can be upgraded after successful authentication.
+- **Sessions:** JWT sessions are stored in `httpOnly` cookies with `sameSite: lax` and the `secure` flag in production.
+- **Server-side validation:** submissions are checked against the form's actual fields, including field ownership, required answers, supported value types, and duplicate answer detection.
+- **Payload limits:** submissions are limited to 200 answers, type-specific string lengths, and 512 KB of serialized UTF-8 data. Express also applies a 1 MB JSON body limit as an additional boundary.
+- **Sensitive form answers:** PASSWORD answers are masked in API responses and response details, excluded from search and previews, omitted from CSV exports, and not written to application logs.
+- **Legacy response privacy:** answers without a valid non-sensitive submission-time field-type snapshot are treated as sensitive and fail closed.
+- **CSV protection:** untrusted text is checked for spreadsheet formula triggers; CSV values are escaped, and a UTF-8 BOM is included for spreadsheet compatibility.
 
-The product makes concrete, verifiable choices rather than broad claims:
+> **Important limitation:** PASSWORD-type form answers are protected at the API, UI, search, export, and logging layers, but application-level encryption at rest for those stored answer values has not yet been implemented. Direct database access or exposed database backups may therefore reveal stored values. This is a documented follow-up security item, not a claim that the data is encrypted at rest.
 
-- Passwords are stored as an HMAC-SHA256 digest over a per-user 16-byte random salt; the salt and digest are kept per row.
-- Sessions are JWTs in `httpOnly` cookies with `sameSite: lax` and `secure` in production, cleared on sign-out.
-- Ownership checks on every protected procedure prevent one account from reading or mutating another's forms, fields, or submissions (IDOR resistance).
-- Draft forms are never served to non-owners; submission is only accepted for published forms.
-- All procedure inputs and service inputs are validated with Zod; column length ceilings are mirrored in the UI so users see a friendly message instead of a server error.
-- CORS is restricted to the configured `WEB_ORIGIN` (plus localhost in development) with credentials.
-- Sign-in failures collapse "email not found" and "wrong password" into one message so the API can't be used to confirm which emails are registered.
-- Password answers are masked with bullets in the response viewer and skipped in list previews (the CSV export writes collected values as-is, so exports aren't sanitized the same way).
+These controls are not a substitute for an independent security audit.
 
-None of this is a substitute for an external audit, but each layer was added with a specific threat in mind. See **Honest limitations** below for where this stops.
+## Automated tests and verification
+
+The latest recorded Phase 1 and Phase 2 verification reported:
+
+| Area | Result |
+| --- | ---: |
+| Authentication and session security tests | 53 passed |
+| Submission validation, privacy, CSV, and payload tests | 70 passed |
+| **Total automated tests** | **123 passed, 0 failed** |
+
+The recorded verification also reported successful type checking, API linting, API production build, and Next.js production build.
+
+Run the test suite locally with:
+
+```bash
+pnpm test
+```
 
 ## Architecture
 
 ```text
-Respondents                               Owners
-   │                                        │
-   ▼                                        ▼
-Browser ── GET /form/[id]         ┌───────────────────────────────┐
-   │                              │  apps/web — Next.js 16        │
-   │                              │  App Router, client components│
-   │                              │  tRPC client + TanStack Query │
-   │                              └───────────────┬───────────────┘
-   │                                              │ tRPC over HTTP
-   │                                              │ (credentials: include)
-   │                              ┌───────────────▼───────────────┐
-   │                              │  apps/api — Express 5         │
-   │                              │  /trpc · /api (OpenAPI) ·    │
-   │                              │  /docs (Scalar) · cookies     │
-   │                              └───────────────┬───────────────┘
-   │                                              │
-   │                              ┌───────────────▼───────────────┐
-   │                              │  packages/trpc — router,      │
-   │                              │  context, auth middleware     │
-   │                              └───────────────┬───────────────┘
-   │                                              │
-   │                              ┌───────────────▼───────────────┐
-   │                              │  packages/services — ownership│
-   │                              │  checks + data access         │
-   │                              └───────────────┬───────────────┘
-   │                                              │
-   │                              ┌───────────────▼───────────────┐
-   │                              │  packages/database — Drizzle  │
-   │                              │  schema + pg client           │
-   │                              └───────────────┬───────────────┘
-   │                                              │
-   │                                         PostgreSQL
+Respondents                              Form owners
+    |                                        |
+    v                                        v
+Public form route                    Next.js web application
+    |                                        |
+    +-------------------+--------------------+
+                        |
+                 tRPC / OpenAPI
+                        |
+                 Express API
+                        |
+                 tRPC router
+                        |
+                Service layer
+             (validation + access)
+                        |
+                 Drizzle ORM
+                        |
+                   PostgreSQL
 ```
-
-The interesting boundary is `packages/trpc` vs `packages/services`: the router is the only place that knows about cookies and OpenAPI metadata, and the services are the only place that queries the database. JWT signing/verification and ownership checks live in the services, so no router can accidentally skip them. The public form is served by the same Next.js app and goes through the same public procedures as any other visitor.
 
 ## Repository structure
 
 ```text
 .
 ├── apps/
-│   ├── api/                  # Express 5 server, tRPC/OpenAPI mounts, CORS, cookies
-│   │   └── src/              # server.ts, index.ts, env.ts
-│   └── web/                  # Next.js 16 app (App Router)
-│       ├── app/              # routes: login, signup, dashboard, builder, public form
-│       ├── components/       # builder, responses, public form, shell, UI (Radix)
-│       ├── hooks/            # typed tRPC query/mutation hooks
-│       ├── lib/              # field types, csv, date, errors, utils
-│       └── trpc/             # client setup (credentials: include)
+│   ├── api/                  # Express API server
+│   └── web/                  # Next.js App Router application
 ├── packages/
-│   ├── database/             # Drizzle schema + client, migrations (drizzle/), drizzle-kit
-│   ├── services/             # user/form/form-field/form-submission services
-│   ├── trpc/                 # router, context, auth middleware, cookie helpers, client types
-│   ├── logger/               # winston logger
-│   ├── eslint-config/        # shared ESLint presets
-│   └── typescript-config/    # shared tsconfig presets
-├── docker-compose.yml        # PostgreSQL 15 for local development
-├── setup.sh                  # copies .env.example → .env, links it into every workspace
+│   ├── database/             # Drizzle schema, migrations, DB client
+│   ├── services/             # Business logic and data access
+│   ├── trpc/                 # Routers, context, auth middleware
+│   ├── logger/               # Shared logging
+│   ├── eslint-config/        # Shared ESLint configuration
+│   └── typescript-config/    # Shared TypeScript configuration
+├── docker-compose.yml        # Local PostgreSQL service
 ├── pnpm-workspace.yaml
 └── turbo.json
 ```
 
 ## Getting started
 
-Requirements: Node ≥ 18, pnpm 9, Docker (for Postgres).
+### Prerequisites
+
+- Node.js 18 or later
+- pnpm 9
+- Docker (for local PostgreSQL)
+
+### Setup
 
 ```bash
-# 1. Install dependencies
+# Install dependencies
 pnpm install
 
-# 2. Create and link environment files
+# Create the root environment file and link workspace env files
 ./setup.sh
-# → copies .env.example to .env if missing, then hard-links it into
-#   apps/* and packages/* so a single root .env drives the whole repo
 
-# 3. Start PostgreSQL
+# Start PostgreSQL
 docker compose up -d postgresdb
 
-# 4. Apply migrations
+# Apply database migrations
 pnpm db:migrate
 
-# 5. Run web (localhost:3000) + API (localhost:8000)
+# Start the web app and API in development mode
 pnpm dev
 ```
 
-Environment variables (see `.env.example`): `PORT`, `BASE_URL`, `WEB_ORIGIN`, `DATABASE_URL`, `POSTGRES_*`, `JWT_SECRET`, `NEXT_PUBLIC_API_URL`, `SKIP_ENV_VALIDATION`, `LOGGER_LEVEL`. The API and web each validate their own subset with Zod at boot, so a missing variable fails fast instead of failing at first request.
+The web application runs at `http://localhost:3000`. The API uses the configured `PORT` value (the local setup defaults to port 8000).
 
-### Useful scripts
+Configure the required values in the root `.env` file. See `.env.example` for the available environment variables, including database connection, API origin, web origin, and JWT configuration.
 
-| Command                | What it does                                              |
-| ---------------------- | --------------------------------------------------------- |
-| `pnpm dev`             | Run the web app and API in watch mode                     |
-| `pnpm build`           | Production build of every workspace via Turborepo         |
-| `pnpm db:generate`     | Generate a Drizzle migration from schema changes          |
-| `pnpm db:migrate`      | Apply pending migrations                                  |
-| `pnpm check-types`     | Type-check all workspaces                                 |
-| `pnpm format`          | Prettier across the repo                                  |
+### Useful commands
 
-## Honest limitations
+| Command | Description |
+| --- | --- |
+| `pnpm dev` | Run workspace development tasks |
+| `pnpm test` | Run automated tests |
+| `pnpm build` | Build all workspaces |
+| `pnpm check-types` | Run TypeScript checks |
+| `pnpm lint` | Run workspace lint tasks |
+| `pnpm db:generate` | Generate Drizzle migrations |
+| `pnpm db:migrate` | Apply database migrations |
+| `pnpm format` | Format TypeScript and Markdown files |
 
-Things I know are missing or rough, stated plainly:
+## Current limitations
 
-- **No automated tests.** The repository has no test suite; verification today is `check-types`, the Next.js build, and manual testing.
-- **Password hashing uses HMAC-SHA256 with a per-user salt**, not a purpose-built KDF like argon2/bcrypt/scrypt. It's a deliberate-vs-mistake trade-off, but a production version should switch.
-- **No email verification.** `email_verified` exists in the schema and the settings page shows a "Verified" badge, but there's no verification flow — the badge is display-only.
-- **No rate limiting** on the auth endpoints.
-- **Submissions are fetched in full** for a form; there's no pagination on the responses view, and `listForms` has no pagination either. Fine for small workloads, not for tens of thousands of rows.
-- **`profileImageUrl` exists in the schema but is never written** — avatars are initials generated client-side, and there's no upload path.
-- **`pnpm lint` is currently broken for the API workspace.** It still uses the legacy `.eslintrc.cjs` format while the repo runs ESLint 9, which requires flat config — the web app lints cleanly, the API task fails at config discovery. Fixing it means migrating `apps/api` to `eslint.config.js`.
-- A few unused starter components and duplicate auth-form variants remain from earlier iterations (e.g. `components/app-sidebar.tsx`, the second `components/auth/*` forms). They're dead code, not features.
+- PASSWORD-type form answers are not yet encrypted at rest in PostgreSQL; see the security note above.
+- Draft forms do not currently provide a separate sandbox mode for submitting test responses.
+- The recorded test and build results describe the verification run; rerun the commands above against your checkout before relying on them for a new release.
 
 ## License
 
-No license is specified in this repository.
+No license is currently specified in this repository.
